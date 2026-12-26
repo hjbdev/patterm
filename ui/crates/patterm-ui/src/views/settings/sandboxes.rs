@@ -12,9 +12,7 @@ use crate::components::{self, forms};
 use crate::ds::{self, ty};
 use crate::state::AppState;
 use crate::state::routines::now_secs;
-use crate::state::sandboxes::{
-    sandbox_phase_label, sandbox_state_label, source_kind_label,
-};
+use crate::state::sandboxes::{sandbox_phase_label, sandbox_state_label, source_kind_label};
 use crate::state::settings::bounded_value;
 use crate::state::settings::sandboxes::TokenForceConfirm;
 use crate::state::usage::ago_label;
@@ -80,12 +78,12 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     // 2. Write-only Sprites token
     let token_status = match view {
         None => subtle_badge("Loading…", k),
-        Some(v) if v.token_configured && v.token_readable => Badge::new("Configured")
-            .variant(BadgeVariant::Success)
-            .build(k),
-        Some(v) if v.token_configured && !v.token_readable => Badge::new("Re-enter required")
-            .variant(BadgeVariant::Warning)
-            .build(k),
+        Some(v) if v.token_configured && v.token_readable => {
+            Badge::new("Configured").variant(BadgeVariant::Success).build(k)
+        }
+        Some(v) if v.token_configured && !v.token_readable => {
+            Badge::new("Re-enter required").variant(BadgeVariant::Warning).build(k)
+        }
         Some(_) => subtle_badge("Not configured", k),
     };
     let token_meta = match view {
@@ -150,12 +148,7 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 .key("settings-sandboxes-token-clear"),
             );
         }
-        col()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .child(token_input)
-            .child(token_actions)
+        col().w_full().min_w(0.0).gap(8.0).child(token_input).child(token_actions)
     };
 
     let mut token_body = col()
@@ -168,19 +161,11 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 .center_y()
                 .flex_wrap()
                 .child(
-                    text("Sprites API token")
-                        .font(ty::tool_row())
-                        .color(c.primary)
-                        .single_line(),
+                    text("Sprites API token").font(ty::tool_row()).color(c.primary).single_line(),
                 )
                 .child(token_status),
         )
-        .child(
-            text(token_meta)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap(),
-        )
+        .child(text(token_meta).font(ty::caption()).color(c.text_muted).wrap())
         .child(token_row);
     if fit.roomy && view.is_some_and(|v| v.token_configured) {
         token_body = token_body.child(
@@ -292,13 +277,7 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         );
 
     let harnesses_text = view
-        .map(|v| {
-            v.supported_harnesses
-                .iter()
-                .map(|h| h.label())
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
+        .map(|v| v.supported_harnesses.iter().map(|h| h.label()).collect::<Vec<_>>().join(", "))
         .unwrap_or_else(|| "Codex, Claude".into());
 
     let mut defaults_body = col()
@@ -333,10 +312,7 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     defaults_body = defaults_body.child(settings_row(
         "Supported harnesses",
         Some("Other harnesses continue launching locally.".into()),
-        text(harnesses_text)
-            .font(ty::compact())
-            .color(c.primary)
-            .single_line(),
+        text(harnesses_text).font(ty::compact()).color(c.primary).single_line(),
         true,
         fit,
     ));
@@ -362,9 +338,7 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             },
         ),
         Some(list) => (
-            list.iter()
-                .map(|ws| workspace_item(s, ws, k, fit))
-                .collect(),
+            list.iter().map(|ws| workspace_item(s, ws, k, fit)).collect(),
             "No sandboxes on this host.",
         ),
     };
@@ -419,21 +393,14 @@ fn state_badge(state: SandboxState, k: &Kit) -> El {
         SandboxState::Failed => BadgeVariant::Danger,
         SandboxState::Cancelled | SandboxState::Destroyed => BadgeVariant::Subtle,
     };
-    Badge::new(sandbox_state_label(state))
-        .variant(variant)
-        .build(k)
+    Badge::new(sandbox_state_label(state)).variant(variant).build(k)
 }
 
 fn workspace_item(s: &AppState, ws: &SandboxWorkspace, k: &Kit, fit: Fit) -> El {
     let c = ds::c();
     let id = ws.id.clone();
     let pending = s.sandboxes.pending_actions.get(&ws.id).copied();
-    let err = s
-        .sandboxes
-        .action_errors
-        .get(&ws.id)
-        .cloned()
-        .or_else(|| ws.error.clone());
+    let err = s.sandboxes.action_errors.get(&ws.id).cloned().or_else(|| ws.error.clone());
 
     let mut title = row()
         .min_w(0.0)
@@ -451,27 +418,24 @@ fn workspace_item(s: &AppState, ws: &SandboxWorkspace, k: &Kit, fit: Fit) -> El 
         .child(state_badge(ws.state, k))
         .child(subtle_badge(ws.harness.label(), k));
     if ws.cleanup_verified {
-        title = title.child(
-            Badge::new("Cleanup verified")
-                .variant(BadgeVariant::Subtle)
-                .build(k),
-        );
+        title = title.child(Badge::new("Cleanup verified").variant(BadgeVariant::Subtle).build(k));
     }
     if let Some(branch) = &ws.assigned_branch {
         title = title.child(subtle_badge(branch, k));
     }
     if ws.has_publish_request == Some(true) {
-        title = title.child(
-            Badge::new("Publish request")
-                .variant(BadgeVariant::Warning)
-                .build(k),
-        );
+        title = title.child(Badge::new("Publish request").variant(BadgeVariant::Warning).build(k));
     } else if ws.pr_url.is_some() {
-        title = title.child(
-            Badge::new("PR opened")
-                .variant(BadgeVariant::Success)
-                .build(k),
-        );
+        title = title.child(Badge::new("PR opened").variant(BadgeVariant::Success).build(k));
+    }
+    if !ws.unsent_prompts.is_empty() {
+        let count = ws.unsent_prompts.len();
+        let label = if count == 1 {
+            "1 unsent prompt".to_owned()
+        } else {
+            format!("{count} unsent prompts")
+        };
+        title = title.child(Badge::new(label).variant(BadgeVariant::Warning).build(k));
     }
 
     let mut meta_parts = vec![
@@ -479,36 +443,22 @@ fn workspace_item(s: &AppState, ws: &SandboxWorkspace, k: &Kit, fit: Fit) -> El 
         source_kind_label(ws.source_kind, ws.base_commit.as_deref()),
     ];
     if let Some(sha) = ws.imported_commit.as_deref() {
-        meta_parts.push(format!(
-            "Imported {}",
-            crate::state::sandboxes_git::short_sha(sha)
-        ));
+        meta_parts.push(format!("Imported {}", crate::state::sandboxes_git::short_sha(sha)));
     }
     if let Some(sha) = ws.pushed_commit.as_deref() {
-        meta_parts.push(format!(
-            "Pushed {}",
-            crate::state::sandboxes_git::short_sha(sha)
-        ));
+        meta_parts.push(format!("Pushed {}", crate::state::sandboxes_git::short_sha(sha)));
     }
     if let Some(msg) = ws.status_message.as_deref().filter(|m| !m.is_empty()) {
         meta_parts.push(msg.to_owned());
     }
     if let Some(ret) = &ws.last_retrieval {
-        meta_parts.push(format!(
-            "Retrieved {}",
-            ago_label(&ret.retrieved_at, now_secs())
-        ));
+        meta_parts.push(format!("Retrieved {}", ago_label(&ret.retrieved_at, now_secs())));
     }
     let meta = meta_parts.join(" · ");
 
     let mut actions = Vec::new();
     if let Some(act) = pending {
-        actions.push(
-            text(act.label())
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        actions.push(text(act.label()).font(ty::caption()).color(c.text_muted).single_line());
     } else {
         let open_id = id.clone();
         actions.push(
@@ -602,12 +552,7 @@ fn workspace_item(s: &AppState, ws: &SandboxWorkspace, k: &Kit, fit: Fit) -> El 
         .py(12.0)
         .gap(6.0)
         .child(title)
-        .child(
-            text(meta)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap(),
-        );
+        .child(text(meta).font(ty::caption()).color(c.text_muted).wrap());
     if !actions.is_empty() {
         card = card.child(
             row()
@@ -621,13 +566,7 @@ fn workspace_item(s: &AppState, ws: &SandboxWorkspace, k: &Kit, fit: Fit) -> El 
         );
     }
     if let Some(err) = err {
-        card = card.child(
-            text(err)
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        card = card.child(text(err).role("alert").font(ty::caption()).color(c.danger).wrap());
     }
     let _ = fit;
     card

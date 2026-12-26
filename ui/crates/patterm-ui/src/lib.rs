@@ -428,6 +428,28 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.adopt_sandbox_workspace(ws.clone());
         s.sandbox_open_session(&ws.id);
     }),
+    ("conv-sandbox-failed", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        let mut ws = crate::state::sandboxes::demo_sandbox_workspace();
+        ws.state = patterm_protocol::sandboxes::SandboxState::Failed;
+        ws.phase = patterm_protocol::sandboxes::SandboxPhase::Failed;
+        ws.status_message = Some("Provisioning failed while bootstrapping Sprite".into());
+        ws.error = Some("Sprites API returned 503 while starting sandbox container.".into());
+        ws.can_cancel = false;
+        ws.can_retrieve = false;
+        ws.can_resume = false;
+        ws.has_publish_request = None;
+        ws.last_retrieval = None;
+        ws.unsent_prompts = vec![
+            "Implement the Git bring-forward confirmation guard and check WASM builds.".into(),
+            "Run clippy and verify desktop + mobile layout snapshots.".into(),
+        ];
+        s.sandboxes.git_statuses.remove(&ws.id);
+        s.adopt_sandbox_workspace(ws.clone());
+        s.sandbox_open_session(&ws.id);
+    }),
     ("sandbox-git-modal", |s| {
         s.tab = Tab::Conversation;
         s.mobile_screen = MobileScreen::Detail;

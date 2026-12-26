@@ -77,9 +77,8 @@ impl SandboxesSettingsState {
     pub fn demo() -> Self {
         let mut st = Self::live();
         let view = demo_settings_view(false, false, 1, 1);
-        st.max_concurrent_input = TextEdit::new(
-            bounded_value(&view.settings.max_concurrent).to_string(),
-        );
+        st.max_concurrent_input =
+            TextEdit::new(bounded_value(&view.settings.max_concurrent).to_string());
         st.view = Some(view);
         st.sandboxes = Some(vec![demo_sandbox_workspace()]);
         st
@@ -116,9 +115,7 @@ impl SandboxesSettingsState {
     }
 
     pub fn has_page_state(&self) -> bool {
-        !self.token_input.text.is_empty()
-            || self.token_force_confirm.is_some()
-            || self.token_saving
+        !self.token_input.text.is_empty() || self.token_force_confirm.is_some() || self.token_saving
     }
 }
 
@@ -208,10 +205,7 @@ impl AppState {
             };
         }
         self.settings_send(NetCommand::HttpPut {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:sandboxes:save:{rev}")),
+            id: self.settings.host.fence(&format!("settings:sandboxes:save:{rev}")),
             path,
             body: serde_json::to_value(&next).ok(),
         });
@@ -251,8 +245,10 @@ impl AppState {
         if !view.supported {
             return;
         }
-        let min = i32::try_from(view.max_concurrent_min).unwrap_or(i32::from(MIN_CONCURRENT_SANDBOXES));
-        let max = i32::try_from(view.max_concurrent_max).unwrap_or(i32::from(MAX_CONCURRENT_SANDBOXES_LIMIT));
+        let min =
+            i32::try_from(view.max_concurrent_min).unwrap_or(i32::from(MIN_CONCURRENT_SANDBOXES));
+        let max = i32::try_from(view.max_concurrent_max)
+            .unwrap_or(i32::from(MAX_CONCURRENT_SANDBOXES_LIMIT));
         let cur = i32::from(bounded_value(&view.settings.max_concurrent));
         let target = (cur + delta).clamp(min, max) as u8;
         self.settings_sandboxes_set_concurrency(target);
@@ -411,10 +407,7 @@ impl AppState {
             force,
         };
         self.settings_send(NetCommand::HttpPut {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:sandboxes:token_put:{rev}")),
+            id: self.settings.host.fence(&format!("settings:sandboxes:token_put:{rev}")),
             path,
             body: serde_json::to_value(&payload).ok(),
         });
@@ -447,10 +440,7 @@ impl AppState {
         self.settings.sandboxes.token_saving = true;
         self.settings.sandboxes.token_error = None;
         self.settings_send(NetCommand::HttpDelete {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:sandboxes:token_del:{rev}")),
+            id: self.settings.host.fence(&format!("settings:sandboxes:token_del:{rev}")),
             path,
         });
     }
@@ -477,8 +467,8 @@ impl AppState {
         if rest == "get" {
             self.settings.sandboxes.loading = false;
             if ok
-                && let Some(view) = result
-                    .and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
+                && let Some(view) =
+                    result.and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
             {
                 self.settings.sandboxes.max_concurrent_input =
                     TextEdit::new(bounded_value(&view.settings.max_concurrent).to_string());
@@ -492,19 +482,15 @@ impl AppState {
                 }
                 self.settings.sandboxes.view = Some(view);
             } else {
-                self.settings.sandboxes.error = Some(
-                    error.unwrap_or_else(|| {
-                        "This host does not support Sprites sandboxes or did not answer.".into()
-                    }),
-                );
+                self.settings.sandboxes.error = Some(error.unwrap_or_else(|| {
+                    "This host does not support Sprites sandboxes or did not answer.".into()
+                }));
             }
             return;
         }
 
         if rest == "list" {
-            if ok
-                && let Some(list) = result.and_then(parse_sandbox_list)
-            {
+            if ok && let Some(list) = result.and_then(parse_sandbox_list) {
                 for ws in &list {
                     self.sandboxes.upsert_workspace(ws.clone());
                 }
@@ -521,8 +507,8 @@ impl AppState {
             }
             self.settings.sandboxes.saving = false;
             if ok
-                && let Some(view) = result
-                    .and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
+                && let Some(view) =
+                    result.and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
             {
                 self.settings.sandboxes.max_concurrent_input =
                     TextEdit::new(bounded_value(&view.settings.max_concurrent).to_string());
@@ -551,8 +537,8 @@ impl AppState {
             }
             self.settings.sandboxes.token_saving = false;
             if ok
-                && let Some(view) = result
-                    .and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
+                && let Some(view) =
+                    result.and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
             {
                 // Never keep the entered token in memory after a successful write.
                 self.settings.sandboxes.token_input = TextEdit::new("");
@@ -579,8 +565,8 @@ impl AppState {
             }
             self.settings.sandboxes.token_saving = false;
             if ok
-                && let Some(view) = result
-                    .and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
+                && let Some(view) =
+                    result.and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
             {
                 self.settings.sandboxes.token_input = TextEdit::new("");
                 self.settings.sandboxes.token_error = None;

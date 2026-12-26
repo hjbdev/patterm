@@ -4023,10 +4023,14 @@ impl AppState {
     /// Destroyed, cancelled, or non-resumable sandboxes cannot restart locally.
     pub fn can_restart_agent(&self) -> bool {
         if let Some(info) = self.active_conversation_sandbox() {
-            return info.can_resume && !matches!(
-                info.state,
-                SandboxState::Destroyed | SandboxState::Destroying | SandboxState::Cancelled | SandboxState::Cancelling
-            );
+            return info.can_resume
+                && !matches!(
+                    info.state,
+                    SandboxState::Destroyed
+                        | SandboxState::Destroying
+                        | SandboxState::Cancelled
+                        | SandboxState::Cancelling
+                );
         }
         self.active_session().is_some()
     }

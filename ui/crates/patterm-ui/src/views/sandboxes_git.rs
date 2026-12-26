@@ -36,12 +36,7 @@ pub fn mount_git_modal(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         body,
         Some(footer),
         |st: &mut AppState| {
-            if st
-                .sandboxes
-                .git_modal
-                .as_ref()
-                .is_some_and(|m| m.busy.is_none())
-            {
+            if st.sandboxes.git_modal.as_ref().is_some_and(|m| m.busy.is_none()) {
                 st.sandbox_close_git_modal();
             }
         },
@@ -63,11 +58,7 @@ fn overview_view(
     let host = modal.host.clone();
     let busy = modal.busy.is_some();
 
-    let mut content = col()
-        .key("sandbox-git-overview")
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0);
+    let mut content = col().key("sandbox-git-overview").w_full().min_w(0.0).gap(12.0);
 
     if let Some(note) = &modal.notice {
         content = content.child(
@@ -80,11 +71,7 @@ fn overview_view(
                 .fill(c.success.alpha(0.12))
                 .border(1.0, c.success.alpha(0.35))
                 .child(
-                    text(note.clone())
-                        .font(ty::caption())
-                        .color(c.primary)
-                        .wrap()
-                        .selectable(true),
+                    text(note.clone()).font(ty::caption()).color(c.primary).wrap().selectable(true),
                 ),
         );
     }
@@ -122,7 +109,9 @@ fn overview_view(
             .child(forms::secondary_button(
                 "Refresh",
                 loading,
-                move |app: &mut AppState| app.sandbox_git_fetch(&refresh_id, refresh_host.as_deref()),
+                move |app: &mut AppState| {
+                    app.sandbox_git_fetch(&refresh_id, refresh_host.as_deref())
+                },
                 k,
             ))
             .child(forms::primary_button(
@@ -144,10 +133,7 @@ fn overview_view(
         SandboxGitProvider::Github | SandboxGitProvider::Gitea => Badge::new(format!(
             "{}{}",
             git_provider_label(st.pr_provider),
-            st.pr_cli
-                .as_deref()
-                .map(|cli| format!(" ({cli})"))
-                .unwrap_or_default()
+            st.pr_cli.as_deref().map(|cli| format!(" ({cli})")).unwrap_or_default()
         ))
         .variant(if st.pr_cli_available {
             BadgeVariant::Success
@@ -155,9 +141,9 @@ fn overview_view(
             BadgeVariant::Warning
         })
         .build(k),
-        SandboxGitProvider::Unsupported => Badge::new("PR unsupported")
-            .variant(BadgeVariant::Subtle)
-            .build(k),
+        SandboxGitProvider::Unsupported => {
+            Badge::new("PR unsupported").variant(BadgeVariant::Subtle).build(k)
+        }
     };
 
     let mut meta_box = col()
@@ -184,7 +170,11 @@ fn overview_view(
                         .color(c.primary)
                         .selectable(true),
                 )
-                .child(Badge::new(format!("Host: {}", st.host_name)).variant(BadgeVariant::Subtle).build(k))
+                .child(
+                    Badge::new(format!("Host: {}", st.host_name))
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
+                )
                 .child(provider_badge),
         )
         .child(
@@ -203,18 +193,9 @@ fn overview_view(
                 .selectable(true),
         );
     }
-    if let Some(err) = st
-        .repo_error
-        .as_deref()
-        .or(st.origin_error.as_deref())
-    {
-        meta_box = meta_box.child(
-            text(err.to_owned())
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+    if let Some(err) = st.repo_error.as_deref().or(st.origin_error.as_deref()) {
+        meta_box = meta_box
+            .child(text(err.to_owned()).role("alert").font(ty::caption()).color(c.danger).wrap());
     }
     if st.local_branch_diverged {
         meta_box = meta_box.child(
@@ -258,11 +239,7 @@ fn overview_view(
                             .color(c.primary)
                             .single_line(),
                     )
-                    .child(
-                        Badge::new("Review only")
-                            .variant(BadgeVariant::Warning)
-                            .build(k),
-                    )
+                    .child(Badge::new("Review only").variant(BadgeVariant::Warning).build(k))
                     .children(req.action.as_deref().map(|act| {
                         Badge::new(if act == "open-pr" {
                             "Suggested: Open PR"
@@ -274,27 +251,18 @@ fn overview_view(
                         .variant(BadgeVariant::Subtle)
                         .build(k)
                     }))
-                    .children(req.draft.then(|| {
-                        Badge::new("Draft")
-                            .variant(BadgeVariant::Subtle)
-                            .build(k)
-                    })),
+                    .children(
+                        req.draft
+                            .then(|| Badge::new("Draft").variant(BadgeVariant::Subtle).build(k)),
+                    ),
             );
         if let Some(title) = req.title.as_deref().filter(|t| !t.trim().is_empty()) {
-            req_box = req_box.child(
-                text(title.to_owned())
-                    .font(ty::ui_row())
-                    .color(c.primary)
-                    .wrap(),
-            );
+            req_box =
+                req_box.child(text(title.to_owned()).font(ty::ui_row()).color(c.primary).wrap());
         }
         if let Some(summary) = req.summary.as_deref().filter(|t| !t.trim().is_empty()) {
-            req_box = req_box.child(
-                text(summary.to_owned())
-                    .font(ty::caption())
-                    .color(c.text_soft)
-                    .wrap(),
-            );
+            req_box = req_box
+                .child(text(summary.to_owned()).font(ty::caption()).color(c.text_soft).wrap());
         }
         if !req.matches_retrieval_head {
             req_box = req_box.child(
@@ -364,12 +332,7 @@ fn overview_view(
             row()
                 .gap(6.0)
                 .center_y()
-                .child(
-                    text("Committed")
-                        .font(ty::tool_row_medium())
-                        .color(c.primary)
-                        .single_line(),
-                )
+                .child(text("Committed").font(ty::tool_row_medium()).color(c.primary).single_line())
                 .child(
                     Badge::new(if st.commit_count == 1 {
                         "1 commit".to_owned()
@@ -413,10 +376,7 @@ fn overview_view(
                 .gap(6.0)
                 .center_y()
                 .child(
-                    text("Uncommitted")
-                        .font(ty::tool_row_medium())
-                        .color(c.primary)
-                        .single_line(),
+                    text("Uncommitted").font(ty::tool_row_medium()).color(c.primary).single_line(),
                 )
                 .child(
                     Badge::new(if st.has_dirty_patch {
@@ -503,28 +463,28 @@ fn overview_view(
 
     // 4. Explicit owner-controlled Git workflow steps
     let import_status = match st.imported_commit.as_deref() {
-        Some(sha) => format!("Imported {} to {}", short_sha(sha), st.assigned_branch),
-        None => st
-            .import_preflight
-            .reason
-            .clone()
-            .unwrap_or_else(|| format!("Ready to import into refs/heads/{} (working tree untouched).", st.assigned_branch)),
+        Some(sha) if st.retrieved_head.as_deref() == Some(sha) => {
+            format!("Imported {} to {}", short_sha(sha), st.assigned_branch)
+        }
+        _ => st.import_preflight.reason.clone().unwrap_or_else(|| {
+            format!(
+                "Ready to import into refs/heads/{} (working tree untouched).",
+                st.assigned_branch
+            )
+        }),
     };
     let push_status = match st.pushed_commit.as_deref() {
-        Some(sha) => format!("Pushed {} to origin/{}", short_sha(sha), st.assigned_branch),
-        None => st
-            .push_preflight
-            .reason
-            .clone()
-            .unwrap_or_else(|| format!("Ready for non-force push to origin/{}.", st.assigned_branch)),
+        Some(sha) if st.retrieved_head.as_deref() == Some(sha) => {
+            format!("Pushed {} to origin/{}", short_sha(sha), st.assigned_branch)
+        }
+        _ => st.push_preflight.reason.clone().unwrap_or_else(|| {
+            format!("Ready for non-force push to origin/{}.", st.assigned_branch)
+        }),
     };
     let pr_status = match &st.pull_request {
         Some(pr) => format!(
             "{}{} · {} ← {} ({})",
-            pr.number
-                .as_deref()
-                .map(|n| format!("#{n} "))
-                .unwrap_or_default(),
+            pr.number.as_deref().map(|n| format!("#{n} ")).unwrap_or_default(),
             pr.title,
             pr.base_branch,
             pr.head_branch,
@@ -613,13 +573,16 @@ fn overview_view(
                         .font(ty::caption())
                         .color(c.text_muted)
                 } else if let Some(err) = &modal.committed_patch_error {
-                    text(err.clone())
-                        .role("alert")
-                        .font(ty::caption())
-                        .color(c.danger)
-                        .wrap()
-                } else if let Some(patch) = modal.committed_patch.as_deref() {
-                    patch_scroller("sandbox-git-committed-patch", patch, modal.committed_patch_truncated, mobile)
+                    text(err.clone()).role("alert").font(ty::caption()).color(c.danger).wrap()
+                } else if let Some(patch) =
+                    modal.matching_committed_patch(st.latest_retrieval_id.as_deref())
+                {
+                    patch_scroller(
+                        "sandbox-git-committed-patch",
+                        patch,
+                        modal.committed_patch_truncated,
+                        mobile,
+                    )
                 } else {
                     forms::xs_secondary_button(
                         "Load committed diff",
@@ -640,13 +603,16 @@ fn overview_view(
                         .font(ty::caption())
                         .color(c.text_muted)
                 } else if let Some(err) = &modal.dirty_patch_error {
-                    text(err.clone())
-                        .role("alert")
-                        .font(ty::caption())
-                        .color(c.danger)
-                        .wrap()
-                } else if let Some(patch) = modal.dirty_patch.as_deref() {
-                    patch_scroller("sandbox-git-dirty-patch", patch, modal.dirty_patch_truncated, mobile)
+                    text(err.clone()).role("alert").font(ty::caption()).color(c.danger).wrap()
+                } else if let Some(patch) =
+                    modal.matching_dirty_patch(st.latest_retrieval_id.as_deref())
+                {
+                    patch_scroller(
+                        "sandbox-git-dirty-patch",
+                        patch,
+                        modal.dirty_patch_truncated,
+                        mobile,
+                    )
                 } else {
                     forms::xs_secondary_button(
                         "Load uncommitted patch",
@@ -679,11 +645,7 @@ fn overview_view(
     let refresh_id = sandbox_id.clone();
     let refresh_host = host.clone();
     let retrieve_id = sandbox_id.clone();
-    let can_retrieve = s
-        .sandboxes
-        .workspaces
-        .get(&sandbox_id)
-        .is_some_and(|w| w.can_retrieve);
+    let can_retrieve = s.sandboxes.workspaces.get(&sandbox_id).is_some_and(|w| w.can_retrieve);
 
     let mut footer = row().gap(8.0).center_y().flex_wrap();
     if can_retrieve {
@@ -737,11 +699,7 @@ fn confirm_view(
     let busy = modal.busy.is_some();
     let drift_err = s.sandbox_git_confirm_drift_error();
 
-    let mut content = col()
-        .key("sandbox-git-confirm")
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0);
+    let mut content = col().key("sandbox-git-confirm").w_full().min_w(0.0).gap(12.0);
 
     if let Some(err) = drift_err.as_ref().or(modal.error.as_ref()) {
         content = content.child(
@@ -759,13 +717,13 @@ fn confirm_view(
 
     match step {
         GitConfirmStep::Import {
+            retrieval_id,
             expected_commit,
             host_name,
             repo_path,
             branch,
             commit_count,
             dirty_preserved,
-            ..
         } => {
             let targets = target_table(
                 "sandbox-git-confirm-targets",
@@ -773,6 +731,7 @@ fn confirm_view(
                     ("Host", host_name.clone()),
                     ("Repository", repo_path.clone()),
                     ("Branch", format!("refs/heads/{branch}")),
+                    ("Retrieval", retrieval_id.clone()),
                     ("Revision", expected_commit.clone()),
                     (
                         "Commits",
@@ -804,7 +763,11 @@ fn confirm_view(
             let footer = confirm_footer(
                 busy,
                 drift_err.is_some(),
-                if busy { "Importing…" } else { "Confirm import" },
+                if busy {
+                    "Importing…"
+                } else {
+                    "Confirm import"
+                },
                 k,
             );
             (
@@ -815,6 +778,7 @@ fn confirm_view(
             )
         }
         GitConfirmStep::Push {
+            retrieval_id,
             expected_commit,
             expected_target_fingerprint,
             host_name,
@@ -822,7 +786,6 @@ fn confirm_view(
             origin_target,
             branch,
             dirty_preserved,
-            ..
         } => {
             let targets = target_table(
                 "sandbox-git-confirm-targets",
@@ -831,6 +794,7 @@ fn confirm_view(
                     ("Repository", repo_path.clone()),
                     ("Origin remote", origin_target.clone()),
                     ("Branch", branch.clone()),
+                    ("Retrieval", retrieval_id.clone()),
                     ("Revision", expected_commit.clone()),
                     (
                         "Fingerprint",
@@ -872,6 +836,7 @@ fn confirm_view(
             )
         }
         GitConfirmStep::OpenPr {
+            retrieval_id,
             expected_commit,
             expected_target_fingerprint,
             host_name,
@@ -887,7 +852,6 @@ fn confirm_view(
             prefilled_from_request,
             request_head_mismatch,
             dirty_preserved,
-            ..
         } => {
             if *prefilled_from_request {
                 content = content.child(
@@ -914,10 +878,8 @@ fn confirm_view(
                         "PR target",
                         format!("{} ({cli_name}) · {repo_target}", git_provider_label(*provider)),
                     ),
-                    (
-                        "Branch",
-                        format!("{} → {}", head_branch, base_branch.text.trim()),
-                    ),
+                    ("Branch", format!("{} → {}", head_branch, base_branch.text.trim())),
+                    ("Retrieval", retrieval_id.clone()),
                     ("Revision", expected_commit.clone()),
                     (
                         "Fingerprint",
@@ -931,68 +893,58 @@ fn confirm_view(
             );
             content = content.child(targets);
 
-            let candidates = status
-                .map(|st| st.base_branch_candidates.clone())
-                .unwrap_or_default();
-            let mut base_col = col()
-                .w_full()
-                .gap(6.0)
-                .child(forms::field_label("Base branch"))
-                .child(
+            let candidates = status.map(|st| st.base_branch_candidates.clone()).unwrap_or_default();
+            let mut base_col =
+                col().w_full().gap(6.0).child(forms::field_label("Base branch")).child(
                     TextInput::new(base_branch.as_ref())
                         .placeholder("main")
                         .label("Base branch")
                         .width(None)
                         .height(32.0)
                         .disabled(busy)
-                        .on_edit(|app: &mut AppState| match app
-                            .sandboxes
-                            .git_modal
-                            .as_mut()
-                            .and_then(|m| m.confirm_step.as_mut())
-                        {
-                            Some(GitConfirmStep::OpenPr { base_branch, .. }) => {
-                                base_branch.as_mut()
+                        .on_edit(|app: &mut AppState| {
+                            match app
+                                .sandboxes
+                                .git_modal
+                                .as_mut()
+                                .and_then(|m| m.confirm_step.as_mut())
+                            {
+                                Some(GitConfirmStep::OpenPr { base_branch, .. }) => {
+                                    base_branch.as_mut()
+                                }
+                                _ => unreachable!("OpenPr confirm step active"),
                             }
-                            _ => unreachable!("OpenPr confirm step active"),
                         })
                         .build(k)
                         .key("sandbox-git-pr-base"),
                 );
             if !candidates.is_empty() {
-                base_col = base_col.child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .flex_wrap()
-                        .children(candidates.into_iter().map(|cand| {
-                            let pick = cand.clone();
-                            forms::xs_ghost_button(
-                                cand,
-                                move |app: &mut AppState| app.sandbox_git_pick_base_branch(&pick),
-                                k,
-                            )
-                        })),
-                );
+                base_col = base_col.child(row().w_full().gap(6.0).flex_wrap().children(
+                    candidates.into_iter().map(|cand| {
+                        let pick = cand.clone();
+                        forms::xs_ghost_button(
+                            cand,
+                            move |app: &mut AppState| app.sandbox_git_pick_base_branch(&pick),
+                            k,
+                        )
+                    }),
+                ));
             }
 
             let form = col()
                 .w_full()
                 .gap(10.0)
                 .child(
-                    col()
-                        .w_full()
-                        .gap(6.0)
-                        .child(forms::field_label("Pull request title"))
-                        .child(
-                            TextInput::new(title.as_ref())
-                                .placeholder("Short summary of the changes")
-                                .label("Pull request title")
-                                .width(None)
-                                .height(32.0)
-                                .autofocus()
-                                .disabled(busy)
-                                .on_edit(|app: &mut AppState| match app
+                    col().w_full().gap(6.0).child(forms::field_label("Pull request title")).child(
+                        TextInput::new(title.as_ref())
+                            .placeholder("Short summary of the changes")
+                            .label("Pull request title")
+                            .width(None)
+                            .height(32.0)
+                            .autofocus()
+                            .disabled(busy)
+                            .on_edit(|app: &mut AppState| {
+                                match app
                                     .sandboxes
                                     .git_modal
                                     .as_mut()
@@ -1000,24 +952,22 @@ fn confirm_view(
                                 {
                                     Some(GitConfirmStep::OpenPr { title, .. }) => title.as_mut(),
                                     _ => unreachable!("OpenPr confirm step active"),
-                                })
-                                .build(k)
-                                .key("sandbox-git-pr-title"),
-                        ),
+                                }
+                            })
+                            .build(k)
+                            .key("sandbox-git-pr-title"),
+                    ),
                 )
                 .child(base_col)
                 .child(
-                    col()
-                        .w_full()
-                        .gap(6.0)
-                        .child(forms::field_label("Description"))
-                        .child(
-                            TextArea::new(body.as_ref())
-                                .placeholder("Describe what changed and how it was verified…")
-                                .label("Pull request description")
-                                .width(None)
-                                .auto_grow(3, 8)
-                                .on_edit(|app: &mut AppState| match app
+                    col().w_full().gap(6.0).child(forms::field_label("Description")).child(
+                        TextArea::new(body.as_ref())
+                            .placeholder("Describe what changed and how it was verified…")
+                            .label("Pull request description")
+                            .width(None)
+                            .auto_grow(3, 8)
+                            .on_edit(|app: &mut AppState| {
+                                match app
                                     .sandboxes
                                     .git_modal
                                     .as_mut()
@@ -1025,10 +975,11 @@ fn confirm_view(
                                 {
                                     Some(GitConfirmStep::OpenPr { body, .. }) => body.as_mut(),
                                     _ => unreachable!("OpenPr confirm step active"),
-                                })
-                                .build(k)
-                                .key("sandbox-git-pr-body"),
-                        ),
+                                }
+                            })
+                            .build(k)
+                            .key("sandbox-git-pr-body"),
+                    ),
                 )
                 .child(forms::checkbox(
                     *draft,
@@ -1041,10 +992,12 @@ fn confirm_view(
             content = content.child(form);
             if *dirty_preserved {
                 content = content.child(
-                    text("Uncommitted changes are kept separately and are not included in this PR.")
-                        .font(ty::caption())
-                        .color(c.warning)
-                        .wrap(),
+                    text(
+                        "Uncommitted changes are kept separately and are not included in this PR.",
+                    )
+                    .font(ty::caption())
+                    .color(c.warning)
+                    .wrap(),
                 );
             }
 
@@ -1120,13 +1073,7 @@ fn target_table(key: &'static str, rows: Vec<(&'static str, String)>, mobile: bo
                 .min_w(0.0)
                 .gap(8.0)
                 .items_start()
-                .child(
-                    text(label)
-                        .w(label_w)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                )
+                .child(text(label).w(label_w).font(ty::caption()).color(c.text_muted).single_line())
                 .child(
                     text(value)
                         .font(ty::mono_xs())
@@ -1154,31 +1101,14 @@ fn action_row(
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(
-            text(title)
-                .font(ty::tool_row_medium())
-                .color(c.primary)
-                .wrap(),
-        )
-        .child(
-            text(detail)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap()
-                .selectable(true),
-        );
-    let btn = forms::xs_secondary_button(button_label, disabled, on_press, k)
-        .key(format!("{key}-btn"));
+        .child(text(title).font(ty::tool_row_medium()).color(c.primary).wrap())
+        .child(text(detail).font(ty::caption()).color(c.text_muted).wrap().selectable(true));
+    let btn =
+        forms::xs_secondary_button(button_label, disabled, on_press, k).key(format!("{key}-btn"));
     let inner = if mobile {
         col().w_full().min_w(0.0).gap(8.0).child(info).child(row().child(btn))
     } else {
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(12.0)
-            .center_y()
-            .child(info)
-            .child(btn)
+        row().w_full().min_w(0.0).gap(12.0).center_y().child(info).child(btn)
     };
     col()
         .key(key)
@@ -1201,12 +1131,8 @@ fn patch_scroller(key: &'static str, patch: &str, truncated: bool, mobile: bool)
             .fill(c.muted.alpha(0.40))
             .scroll(ScrollSpec::default())
             .child(
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .px(12.0)
-                    .py(8.0)
-                    .children(patch.split('\n').map(|line| {
+                col().w_full().min_w(0.0).px(12.0).py(8.0).children(patch.split('\n').map(
+                    |line| {
                         let color = if line.starts_with("+++") || line.starts_with("---") {
                             c.text_muted
                         } else if line.starts_with("@@") {
@@ -1227,7 +1153,8 @@ fn patch_scroller(key: &'static str, patch: &str, truncated: bool, mobile: bool)
                         .color(color)
                         .wrap_anywhere()
                         .selectable(true)
-                    })),
+                    },
+                )),
             ),
     );
     if truncated {

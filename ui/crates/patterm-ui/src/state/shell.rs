@@ -1564,10 +1564,7 @@ impl AppState {
                         .as_ref()
                         .and_then(|e| e.source_kind)
                         .unwrap_or(SandboxSourceKind::GitBundle),
-                    source_path: self
-                        .active_project()
-                        .map(|p| p.path.clone())
-                        .unwrap_or_default(),
+                    source_path: self.active_project().map(|p| p.path.clone()).unwrap_or_default(),
                     base_commit: self
                         .sandboxes
                         .eligibility
@@ -1591,6 +1588,7 @@ impl AppState {
                     pushed_commit: None,
                     pr_url: None,
                     has_publish_request: None,
+                    unsent_prompts: Vec::new(),
                 };
                 let summary = super::sandboxes::sandbox_summary_from_workspace(&ws);
                 (Some(ws), Some(summary))

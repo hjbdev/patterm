@@ -14,11 +14,11 @@ use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::hosts::PeerLinkState;
 use patterm_protocol::sandboxes::{
     DEFAULT_MAX_CONCURRENT_SANDBOXES, DestroySandbox, LaunchSandboxAgent, LaunchedSandboxAgent,
-    MAX_CONCURRENT_SANDBOXES_LIMIT, MIN_CONCURRENT_SANDBOXES, PROVIDER_LABEL,
-    SUPPORTED_HARNESSES, SandboxDestroyResult, SandboxEligibility, SandboxList, SandboxPatch,
-    SandboxPhase, SandboxProvider, SandboxRetrievalResult, SandboxRetrievalSummary,
-    SandboxResumed, SandboxSettings, SandboxSettingsView, SandboxSourceKind, SandboxState,
-    SandboxWorkspace, SessionPlacement, SessionSandboxSummary,
+    MAX_CONCURRENT_SANDBOXES_LIMIT, MIN_CONCURRENT_SANDBOXES, PROVIDER_LABEL, SUPPORTED_HARNESSES,
+    SandboxDestroyResult, SandboxEligibility, SandboxList, SandboxPatch, SandboxPhase,
+    SandboxProvider, SandboxResumed, SandboxRetrievalResult, SandboxRetrievalSummary,
+    SandboxSettings, SandboxSettingsView, SandboxSourceKind, SandboxState, SandboxWorkspace,
+    SessionPlacement, SessionSandboxSummary,
 };
 use rune::TextEdit;
 use serde_json::Value;
@@ -117,6 +117,7 @@ pub struct ActiveSandboxInfo {
     pub pushed_commit: Option<String>,
     pub pr_url: Option<String>,
     pub has_publish_request: bool,
+    pub unsent_prompts: Vec<String>,
     pub host: Option<String>,
     pub full: Option<SandboxWorkspace>,
 }
@@ -159,6 +160,8 @@ pub struct SandboxesUiState {
     pub git_statuses: HashMap<String, patterm_protocol::sandboxes::SandboxGitStatus>,
     /// In-flight `GET /api/sandboxes/{id}/git` requests.
     pub git_loading: HashSet<String>,
+    /// Monotonic fetch sequence per sandbox ID to drop stale `git_status` replies.
+    pub(crate) git_status_seq: HashMap<String, u64>,
     /// Last Git status fetch error keyed by sandbox ID.
     pub git_errors: HashMap<String, String>,
     /// Sequence counter for Git committed/dirty diff previews.
@@ -166,7 +169,7 @@ pub struct SandboxesUiState {
     /// Whether the Ready sandbox details drawer/card is expanded in the conversation view.
     pub conv_details_open: bool,
     /// Pending patch fetch sequence to drop stale patch replies.
-    patch_seq: u64,
+    pub(crate) patch_seq: u64,
 }
 
 impl Default for SandboxesUiState {
@@ -199,6 +202,7 @@ impl SandboxesUiState {
             git_modal: None,
             git_statuses: HashMap::new(),
             git_loading: HashSet::new(),
+            git_status_seq: HashMap::new(),
             git_errors: HashMap::new(),
             git_patch_seq: 0,
             conv_details_open: false,
@@ -230,15 +234,11 @@ impl SandboxesUiState {
     }
 
     pub fn has_modal_open(&self) -> bool {
-        self.retrieval_modal.is_some()
-            || self.destroy_modal.is_some()
-            || self.git_modal.is_some()
+        self.retrieval_modal.is_some() || self.destroy_modal.is_some() || self.git_modal.is_some()
     }
 
     pub fn text_focused(&self) -> bool {
-        self.destroy_modal
-            .as_ref()
-            .is_some_and(|m| m.confirm_input.focused)
+        self.destroy_modal.as_ref().is_some_and(|m| m.confirm_input.focused)
             || self
                 .git_modal
                 .as_ref()
@@ -358,6 +358,7 @@ pub fn demo_sandbox_workspace() -> SandboxWorkspace {
         pushed_commit: None,
         pr_url: None,
         has_publish_request: Some(true),
+        unsent_prompts: Vec::new(),
     }
 }
 
@@ -436,10 +437,7 @@ pub fn sandbox_summary_from_workspace(ws: &SandboxWorkspace) -> SessionSandboxSu
         source_kind: ws.source_kind,
         base_commit: ws.base_commit.clone(),
         cleanup_verified: ws.cleanup_verified,
-        last_retrieved_at: ws
-            .last_retrieval
-            .as_ref()
-            .map(|r| r.retrieved_at.clone()),
+        last_retrieved_at: ws.last_retrieval.as_ref().map(|r| r.retrieved_at.clone()),
         updated_at: ws.updated_at.clone(),
         assigned_branch: ws.assigned_branch.clone(),
         imported_commit: ws.imported_commit.clone(),
@@ -450,10 +448,7 @@ pub fn sandbox_summary_from_workspace(ws: &SandboxWorkspace) -> SessionSandboxSu
 }
 
 pub(crate) fn sandbox_action_path(sandbox_id: &str, suffix: &str, host: Option<&str>) -> String {
-    let base = format!(
-        "/api/sandboxes/{}{suffix}",
-        url_encode_component(sandbox_id)
-    );
+    let base = format!("/api/sandboxes/{}{suffix}", url_encode_component(sandbox_id));
     // A host-qualified sandbox ID (`host:sandbox_...`) routes itself on the server;
     // avoid double-qualifying if it already carries the host prefix.
     match host {
@@ -478,10 +473,7 @@ impl AppState {
                     .hosts
                     .as_ref()
                     .and_then(|o| o.peers.iter().find(|p| p.name == host))
-                    && entry
-                        .bound_id
-                        .as_ref()
-                        .is_some_and(|bound| bound != &peer.host_id)
+                    && entry.bound_id.as_ref().is_some_and(|bound| bound != &peer.host_id)
                 {
                     return None;
                 }
@@ -499,9 +491,7 @@ impl AppState {
     /// Whether any launch surface (NewConversation hero, New agent modal, or
     /// Command Palette) is currently open.
     fn launch_surface_open(&self) -> bool {
-        self.tab == Tab::NewConversation
-            || self.shell.new_agent_open
-            || self.nav.palette.open
+        self.tab == Tab::NewConversation || self.shell.new_agent_open || self.nav.palette.open
     }
 
     /// Pin an active `Sandbox` placement before settings are invalidated,
@@ -668,9 +658,7 @@ impl AppState {
         if self.conn != ConnState::Live {
             return;
         }
-        if self.tab != Tab::NewConversation
-            && !self.shell.new_agent_open
-            && !self.nav.palette.open
+        if self.tab != Tab::NewConversation && !self.shell.new_agent_open && !self.nav.palette.open
         {
             return;
         }
@@ -680,8 +668,7 @@ impl AppState {
         let host = self.launch_target_host();
         match host.as_deref() {
             None => {
-                if self.sandboxes.local_settings.is_none()
-                    && !self.sandboxes.local_settings_pending
+                if self.sandboxes.local_settings.is_none() && !self.sandboxes.local_settings_pending
                 {
                     self.sandboxes.local_settings_pending = true;
                     let epoch = self.sandboxes.local_settings_epoch;
@@ -707,11 +694,7 @@ impl AppState {
                     .and_then(|o| o.peers.iter().find(|p| p.name == host))
                     .map(|p| p.host_id.clone());
                 let epoch = self.sandboxes.remote_epoch;
-                let entry = self
-                    .sandboxes
-                    .remote_settings
-                    .entry(host.to_owned())
-                    .or_default();
+                let entry = self.sandboxes.remote_settings.entry(host.to_owned()).or_default();
                 if entry.bound_id.is_none() {
                     entry.bound_id = bound;
                 }
@@ -798,20 +781,20 @@ impl AppState {
         if let Some(modal) = self.sandboxes.destroy_modal.as_mut() {
             modal.busy = false;
         }
+        self.sandboxes.patch_seq = self.sandboxes.patch_seq.wrapping_add(1);
         if let Some(modal) = self.sandboxes.retrieval_modal.as_mut() {
             modal.loading_patch = false;
         }
         self.sandboxes.git_loading.clear();
-        let reopen_git = self
-            .sandboxes
-            .git_modal
-            .as_mut()
-            .map(|modal| {
-                modal.busy = None;
-                modal.committed_patch_loading = false;
-                modal.dirty_patch_loading = false;
-                (modal.sandbox_id.clone(), modal.host.clone())
-            });
+        for seq in self.sandboxes.git_status_seq.values_mut() {
+            *seq = seq.wrapping_add(1);
+        }
+        self.sandboxes.git_patch_seq = self.sandboxes.git_patch_seq.wrapping_add(1);
+        let reopen_git = self.sandboxes.git_modal.as_mut().map(|modal| {
+            modal.busy = None;
+            modal.invalidate_patches();
+            (modal.sandbox_id.clone(), modal.host.clone())
+        });
         if let Some((sid, host)) = reopen_git {
             self.sandbox_git_fetch(&sid, host.as_deref());
         }
@@ -871,10 +854,7 @@ impl AppState {
         if self.conn != ConnState::Live {
             return;
         }
-        if self.tab == Tab::NewConversation
-            || self.shell.new_agent_open
-            || self.nav.palette.open
-        {
+        if self.tab == Tab::NewConversation || self.shell.new_agent_open || self.nav.palette.open {
             self.ensure_launch_sandbox_data();
         }
         if sandboxes_changed {
@@ -997,10 +977,7 @@ impl AppState {
                     .clone()
                     .or_else(|| summary.and_then(|s| s.assigned_branch.clone()))
                     .or_else(|| {
-                        self.sandboxes
-                            .git_statuses
-                            .get(&ws.id)
-                            .map(|g| g.assigned_branch.clone())
+                        self.sandboxes.git_statuses.get(&ws.id).map(|g| g.assigned_branch.clone())
                     }),
                 imported_commit: ws
                     .imported_commit
@@ -1042,10 +1019,8 @@ impl AppState {
                             .and_then(|g| g.publish_request.as_ref())
                             .is_some_and(|r| !r.dismissed)
                     }),
-                host: ws
-                    .host
-                    .clone()
-                    .or_else(|| session.and_then(|s| s.host.clone())),
+                unsent_prompts: ws.unsent_prompts.clone(),
+                host: ws.host.clone().or_else(|| session.and_then(|s| s.host.clone())),
                 full: Some(ws.clone()),
             });
         }
@@ -1075,6 +1050,7 @@ impl AppState {
             pushed_commit: s.pushed_commit.clone(),
             pr_url: s.pr_url.clone(),
             has_publish_request: s.has_publish_request.unwrap_or(false),
+            unsent_prompts: Vec::new(),
             host: session.and_then(|sess| sess.host.clone()),
             full: None,
         })
@@ -1101,11 +1077,7 @@ impl AppState {
             .or_else(|| {
                 self.sessions
                     .iter()
-                    .find(|s| {
-                        s.sandbox
-                            .as_ref()
-                            .is_some_and(|sb| sb.sandbox_id == sandbox_id)
-                    })
+                    .find(|s| s.sandbox.as_ref().is_some_and(|sb| sb.sandbox_id == sandbox_id))
                     .and_then(|s| s.host.clone())
             })
     }
@@ -1195,10 +1167,16 @@ impl AppState {
                     remote_branch: Some("main".into()),
                     base_commit: ws.base_commit.clone(),
                     changed_files: vec!["README.md".into()],
-                    patch_path: Some(format!("/var/lib/patterm/sandboxes/{}/ret_demo_new.patch", ws.id)),
+                    patch_path: Some(format!(
+                        "/var/lib/patterm/sandboxes/{}/ret_demo_new.patch",
+                        ws.id
+                    )),
                     patch_bytes: 128,
                     patch_sha256: Some("abc123".into()),
-                    bundle_path: Some(format!("/var/lib/patterm/sandboxes/{}/ret_demo_new.bundle", ws.id)),
+                    bundle_path: Some(format!(
+                        "/var/lib/patterm/sandboxes/{}/ret_demo_new.bundle",
+                        ws.id
+                    )),
                     bundle_bytes: 512,
                     archive_path: None,
                     archive_bytes: 0,
@@ -1252,11 +1230,7 @@ impl AppState {
                     .cloned()
             })
             .or_else(|| {
-                self.conversation
-                    .sandbox
-                    .as_deref()
-                    .filter(|w| w.id == sandbox_id)
-                    .cloned()
+                self.conversation.sandbox.as_deref().filter(|w| w.id == sandbox_id).cloned()
             })
         else {
             return;
@@ -1266,6 +1240,7 @@ impl AppState {
         };
         let has_patch = retrieval.patch_path.is_some();
         let retrieval_id = retrieval.id.clone();
+        self.sandboxes.patch_seq = self.sandboxes.patch_seq.wrapping_add(1);
         self.sandboxes.retrieval_modal = Some(SandboxRetrievalModal {
             sandbox_id: ws.id.clone(),
             sprite_name: ws.sprite_name.clone(),
@@ -1285,7 +1260,12 @@ impl AppState {
         }
     }
 
-    pub fn sandbox_fetch_patch(&mut self, sandbox_id: &str, retrieval_id: &str, host: Option<&str>) {
+    pub fn sandbox_fetch_patch(
+        &mut self,
+        sandbox_id: &str,
+        retrieval_id: &str,
+        host: Option<&str>,
+    ) {
         let Some(net) = self.net.clone() else { return };
         self.sandboxes.patch_seq = self.sandboxes.patch_seq.wrapping_add(1);
         let seq = self.sandboxes.patch_seq;
@@ -1301,6 +1281,7 @@ impl AppState {
     }
 
     pub fn sandbox_close_retrieval_modal(&mut self) {
+        self.sandboxes.patch_seq = self.sandboxes.patch_seq.wrapping_add(1);
         self.sandboxes.retrieval_modal = None;
     }
 
@@ -1317,21 +1298,18 @@ impl AppState {
                     .as_ref()
                     .and_then(|list| list.iter().find(|w| w.id == sandbox_id))
             })
-            .or_else(|| {
-                self.conversation
-                    .sandbox
-                    .as_deref()
-                    .filter(|w| w.id == sandbox_id)
-            }) {
-            let running = self.sessions.iter().any(|s| {
-                s.id == ws.session_id && !super::conversation::session_ended(&s.status)
-            }) || matches!(ws.state, SandboxState::Provisioning | SandboxState::Ready);
+            .or_else(|| self.conversation.sandbox.as_deref().filter(|w| w.id == sandbox_id))
+        {
+            let running =
+                self.sessions.iter().any(|s| {
+                    s.id == ws.session_id && !super::conversation::session_ended(&s.status)
+                }) || matches!(ws.state, SandboxState::Provisioning | SandboxState::Ready);
             (ws.sprite_name.clone(), ws.host.clone(), running)
-        } else if let Some(sess) = self.sessions.iter().find(|s| {
-            s.sandbox
-                .as_ref()
-                .is_some_and(|sb| sb.sandbox_id == sandbox_id)
-        }) {
+        } else if let Some(sess) = self
+            .sessions
+            .iter()
+            .find(|s| s.sandbox.as_ref().is_some_and(|sb| sb.sandbox_id == sandbox_id))
+        {
             let sb = sess.sandbox.as_ref().unwrap();
             let running = !super::conversation::session_ended(&sess.status);
             (sb.sprite_name.clone(), sess.host.clone(), running)
@@ -1413,19 +1391,14 @@ impl AppState {
     /// Jump from Settings › Sandboxes (or any workspace list) straight to the
     /// sandbox's conversation, even when Sandboxes opt-in is disabled.
     pub fn sandbox_open_session(&mut self, sandbox_id: &str) {
-        let ws = self
-            .sandboxes
-            .workspaces
-            .get(sandbox_id)
-            .cloned()
-            .or_else(|| {
-                self.settings
-                    .sandboxes
-                    .sandboxes
-                    .as_ref()
-                    .and_then(|list| list.iter().find(|w| w.id == sandbox_id))
-                    .cloned()
-            });
+        let ws = self.sandboxes.workspaces.get(sandbox_id).cloned().or_else(|| {
+            self.settings
+                .sandboxes
+                .sandboxes
+                .as_ref()
+                .and_then(|list| list.iter().find(|w| w.id == sandbox_id))
+                .cloned()
+        });
         let Some(ws) = ws else { return };
         if self.tab == Tab::Settings {
             self.settings_on_leave();
@@ -1481,20 +1454,13 @@ impl AppState {
         let summary = sandbox_summary_from_workspace(&ws);
         for sess in &mut self.sessions {
             if sess.id == ws.session_id
-                || sess
-                    .sandbox
-                    .as_ref()
-                    .is_some_and(|s| s.sandbox_id == ws.id)
+                || sess.sandbox.as_ref().is_some_and(|s| s.sandbox_id == ws.id)
             {
                 sess.placement = SessionPlacement::Sandbox;
                 sess.sandbox = Some(summary.clone());
             }
         }
-        if self
-            .conversation
-            .sandbox
-            .as_ref()
-            .is_some_and(|cur| cur.id == ws.id)
+        if self.conversation.sandbox.as_ref().is_some_and(|cur| cur.id == ws.id)
             || self.selected_session_id.as_deref() == Some(ws.session_id.as_str())
         {
             self.conversation.placement = Some(SessionPlacement::Sandbox);
@@ -1503,7 +1469,8 @@ impl AppState {
         if let Some(list) = self.settings.sandboxes.sandboxes.as_mut() {
             if let Some(existing) = list.iter_mut().find(|item| item.id == ws.id) {
                 *existing = ws.clone();
-            } else if ws.state != SandboxState::Destroyed || self.settings.sandboxes.include_destroyed
+            } else if ws.state != SandboxState::Destroyed
+                || self.settings.sandboxes.include_destroyed
             {
                 list.insert(0, ws.clone());
             }
@@ -1534,8 +1501,8 @@ impl AppState {
             }
             self.sandboxes.local_settings_pending = false;
             if ok
-                && let Some(view) = result
-                    .and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
+                && let Some(view) =
+                    result.and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
             {
                 if !view.supported || !view.settings.enabled {
                     self.latch_active_sandbox_launch();
@@ -1562,10 +1529,7 @@ impl AppState {
                 .then_some(result)
                 .flatten()
                 .and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok());
-            if parsed
-                .as_ref()
-                .is_none_or(|view| !view.supported || !view.settings.enabled)
-            {
+            if parsed.as_ref().is_none_or(|view| !view.supported || !view.settings.enabled) {
                 self.latch_active_sandbox_launch();
             }
             if let Some(entry) = self.sandboxes.remote_settings.get_mut(host) {
@@ -1588,8 +1552,8 @@ impl AppState {
             }
             self.sandboxes.eligibility_loading = false;
             if ok
-                && let Some(elig) = result
-                    .and_then(|v| serde_json::from_value::<SandboxEligibility>(v).ok())
+                && let Some(elig) =
+                    result.and_then(|v| serde_json::from_value::<SandboxEligibility>(v).ok())
             {
                 self.sandboxes.eligibility = Some(elig);
                 self.sandboxes.eligibility_error = None;
@@ -1603,8 +1567,8 @@ impl AppState {
 
         if let Some(_sandbox_id) = rest.strip_prefix("get:") {
             if ok
-                && let Some(ws) = result
-                    .and_then(|v| serde_json::from_value::<SandboxWorkspace>(v).ok())
+                && let Some(ws) =
+                    result.and_then(|v| serde_json::from_value::<SandboxWorkspace>(v).ok())
             {
                 self.adopt_sandbox_workspace(ws);
             }
@@ -1614,8 +1578,8 @@ impl AppState {
         if let Some(sandbox_id) = rest.strip_prefix("cancel:") {
             self.sandboxes.pending_actions.remove(sandbox_id);
             if ok
-                && let Some(ws) = result
-                    .and_then(|v| serde_json::from_value::<SandboxWorkspace>(v).ok())
+                && let Some(ws) =
+                    result.and_then(|v| serde_json::from_value::<SandboxWorkspace>(v).ok())
             {
                 self.adopt_sandbox_workspace(ws);
                 self.request_workbench_sync(false);
@@ -1632,8 +1596,8 @@ impl AppState {
             self.sandboxes.pending_actions.remove(sandbox_id);
             self.conversation.restarting = false;
             if ok
-                && let Some(resumed) = result
-                    .and_then(|v| serde_json::from_value::<SandboxResumed>(v).ok())
+                && let Some(resumed) =
+                    result.and_then(|v| serde_json::from_value::<SandboxResumed>(v).ok())
             {
                 let session_id = resumed.session_id.clone();
                 let process_id = resumed.process_id.clone();
@@ -1677,9 +1641,7 @@ impl AppState {
                 self.request_workbench_sync(false);
             } else {
                 let err = error.unwrap_or_else(|| "Could not resume sandbox.".into());
-                self.sandboxes
-                    .action_errors
-                    .insert(sandbox_id.to_owned(), err.clone());
+                self.sandboxes.action_errors.insert(sandbox_id.to_owned(), err.clone());
                 if self
                     .active_conversation_sandbox()
                     .is_some_and(|info| info.sandbox_id == sandbox_id)
@@ -1693,8 +1655,8 @@ impl AppState {
         if let Some(sandbox_id) = rest.strip_prefix("retrieve:") {
             self.sandboxes.pending_actions.remove(sandbox_id);
             if ok
-                && let Some(res) = result
-                    .and_then(|v| serde_json::from_value::<SandboxRetrievalResult>(v).ok())
+                && let Some(res) =
+                    result.and_then(|v| serde_json::from_value::<SandboxRetrievalResult>(v).ok())
             {
                 let ws = res.sandbox;
                 let sprite_name = ws.sprite_name.clone();
@@ -1704,6 +1666,7 @@ impl AppState {
                 if is_git {
                     self.sandbox_git_fetch(sandbox_id, host.as_deref());
                 }
+                self.sandboxes.patch_seq = self.sandboxes.patch_seq.wrapping_add(1);
                 self.sandboxes.retrieval_modal = Some(SandboxRetrievalModal {
                     sandbox_id: sandbox_id.to_owned(),
                     sprite_name,
@@ -1735,9 +1698,12 @@ impl AppState {
             {
                 modal.loading_patch = false;
                 if ok
-                    && let Some(patch) = result
-                        .and_then(|v| serde_json::from_value::<SandboxPatch>(v).ok())
+                    && let Some(patch) =
+                        result.and_then(|v| serde_json::from_value::<SandboxPatch>(v).ok())
                 {
+                    if patch.retrieval_id != modal.retrieval.id {
+                        return;
+                    }
                     modal.patch = Some(patch.patch);
                     modal.truncated = patch.truncated;
                     modal.error = None;
@@ -1752,8 +1718,8 @@ impl AppState {
         if let Some(sandbox_id) = rest.strip_prefix("destroy:") {
             self.sandboxes.pending_actions.remove(sandbox_id);
             if ok
-                && let Some(res) = result
-                    .and_then(|v| serde_json::from_value::<SandboxDestroyResult>(v).ok())
+                && let Some(res) =
+                    result.and_then(|v| serde_json::from_value::<SandboxDestroyResult>(v).ok())
             {
                 self.adopt_sandbox_workspace(res.sandbox);
                 if self
@@ -1778,9 +1744,7 @@ impl AppState {
                 }
             } else {
                 let err = error.unwrap_or_else(|| "Could not destroy sandbox.".into());
-                self.sandboxes
-                    .action_errors
-                    .insert(sandbox_id.to_owned(), err.clone());
+                self.sandboxes.action_errors.insert(sandbox_id.to_owned(), err.clone());
                 if let Some(modal) = self.sandboxes.destroy_modal.as_mut()
                     && modal.sandbox_id == sandbox_id
                 {
@@ -1820,11 +1784,7 @@ impl AppState {
                 && self.shell.launch_prompt.text == sent
             {
                 self.shell.launch_prompt = TextEdit::new("");
-            } else if self
-                .shell
-                .launch_drafts
-                .get(&project)
-                .is_some_and(|draft| draft.text == sent)
+            } else if self.shell.launch_drafts.get(&project).is_some_and(|draft| draft.text == sent)
             {
                 self.shell.launch_drafts.remove(&project);
             }
@@ -1894,7 +1854,5 @@ pub(crate) fn launch_sandbox_payload(
 
 /// Parse a `SandboxList` JSON response safely.
 pub(crate) fn parse_sandbox_list(val: Value) -> Option<Vec<SandboxWorkspace>> {
-    serde_json::from_value::<SandboxList>(val)
-        .ok()
-        .map(|list| list.sandboxes)
+    serde_json::from_value::<SandboxList>(val).ok().map(|list| list.sandboxes)
 }

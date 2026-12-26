@@ -710,25 +710,14 @@ fn run_on_bar(s: &AppState, k: &Kit, block_reason: Option<&str>) -> El {
     .key("hero-run-on");
 
     let needs_settings = block_reason.is_some_and(|r| r.contains("Settings"));
-    let mut bar = col()
-        .key("hero-run-on-wrap")
-        .w_full()
-        .pt(12.0)
-        .gap(6.0)
-        .items_center()
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text("Run on")
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                )
-                .child(selector),
-        );
+    let mut bar = col().key("hero-run-on-wrap").w_full().pt(12.0).gap(6.0).items_center().child(
+        row()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(text("Run on").font(ty::caption()).color(c.text_muted).single_line())
+            .child(selector),
+    );
 
     if let Some(reason) = block_reason {
         let mut alert = row()
