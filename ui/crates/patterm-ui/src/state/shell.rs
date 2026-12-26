@@ -1362,6 +1362,7 @@ pub(crate) fn launch_agent_payload(
         name: None,
         initial_prompt: (!prompt.is_empty()).then_some(prompt),
         initial_attachments: if hero { files } else { Vec::new() },
+        placement: None,
     }
 }
 
@@ -1380,8 +1381,10 @@ impl AppState {
         self.shell.launch_error = None;
         self.shell.launch_target = None;
         self.shell.launch_target_combo.close();
+        self.sandboxes.reset_launch_choice();
         self.ensure_launch_host_data();
         self.normalise_launch_harness();
+        self.ensure_launch_sandbox_data();
         self.shell.launch_preset = 0;
         self.shell.launch_worktree = self
             .selected_worktree_id
@@ -1452,6 +1455,13 @@ impl AppState {
             self.shell.launch_error = Some("Select an available harness before launching.".into());
             return;
         }
+        let placement = self.resolved_launch_placement();
+        if placement == patterm_protocol::sandboxes::SessionPlacement::Sandbox
+            && let Some(reason) = self.launch_sandbox_block_reason()
+        {
+            self.shell.launch_error = Some(reason);
+            return;
+        }
         let harness = self.shell.launch_harness;
         let selection = self.launch_selection();
         let model = selection.model.clone();
@@ -1474,28 +1484,47 @@ impl AppState {
                 )
             });
             let files = if hero { self.ready_files() } else { Vec::new() };
-            let payload = launch_agent_payload(
-                harness,
-                selection,
-                target.target_project_id.clone(),
-                worktree_id.clone(),
-                prompt,
-                hero,
-                files,
-            );
-            let body = serde_json::to_value(&payload).unwrap_or(Value::Null);
-            let path = self.launch_agents_path(target.host.as_deref());
-            net.send(NetCommand::HttpPost {
-                id: "launch_agent".into(),
-                path,
-                body: Some(body),
-            });
+            if placement == patterm_protocol::sandboxes::SessionPlacement::Sandbox {
+                let payload = super::sandboxes::launch_sandbox_payload(
+                    harness,
+                    selection,
+                    target.target_project_id.clone(),
+                    worktree_id.clone(),
+                    prompt,
+                    hero,
+                    files,
+                );
+                let body = serde_json::to_value(&payload).unwrap_or(Value::Null);
+                let path = super::hosts::on_host("/api/sandboxes/launch", target.host.as_deref());
+                net.send(NetCommand::HttpPost {
+                    id: "launch_sandbox_agent".into(),
+                    path,
+                    body: Some(body),
+                });
+            } else {
+                let payload = launch_agent_payload(
+                    harness,
+                    selection,
+                    target.target_project_id.clone(),
+                    worktree_id.clone(),
+                    prompt,
+                    hero,
+                    files,
+                );
+                let body = serde_json::to_value(&payload).unwrap_or(Value::Null);
+                let path = self.launch_agents_path(target.host.as_deref());
+                net.send(NetCommand::HttpPost {
+                    id: "launch_agent".into(),
+                    path,
+                    body: Some(body),
+                });
+            }
             self.shell.launch_error = None;
             self.shell.launch_pending = true;
             return;
         }
 
-        // Demo mode never touches the network: append a local session.
+        // Demo mode never touches the network: append a local or demo sandbox session.
         let short = super::uuid::new_v4();
         let short = &short[..8];
         let id = format!("sess_{short}");
@@ -1511,6 +1540,62 @@ impl AppState {
             .map(|line| truncate_label(line, 52))
             .unwrap_or_else(|| format!("New {} agent", harness.short_label()));
         let project_id = target.project_id.clone();
+        let (demo_sandbox, demo_summary) =
+            if placement == patterm_protocol::sandboxes::SessionPlacement::Sandbox {
+                use patterm_protocol::sandboxes::*;
+                let ws = SandboxWorkspace {
+                    id: format!("sandbox_{short}"),
+                    project_id: project_id.clone(),
+                    session_id: id.clone(),
+                    process_id: process_id.clone(),
+                    worktree_id: worktree_id.clone(),
+                    harness,
+                    provider: SandboxProvider::Sprites,
+                    provider_label: PROVIDER_LABEL.into(),
+                    sprite_name: format!("patterm-demo-{short}"),
+                    sprite_id: None,
+                    state: SandboxState::Provisioning,
+                    phase: SandboxPhase::CreatingSprite,
+                    status_message: Some("Creating Sprites sandbox…".into()),
+                    error: None,
+                    source_kind: self
+                        .sandboxes
+                        .eligibility
+                        .as_ref()
+                        .and_then(|e| e.source_kind)
+                        .unwrap_or(SandboxSourceKind::GitBundle),
+                    source_path: self.active_project().map(|p| p.path.clone()).unwrap_or_default(),
+                    base_commit: self
+                        .sandboxes
+                        .eligibility
+                        .as_ref()
+                        .and_then(|e| e.base_commit.clone()),
+                    remote_dir: "/workspace".into(),
+                    can_resume: false,
+                    can_retrieve: false,
+                    can_cancel: true,
+                    can_destroy: true,
+                    cleanup_verified: false,
+                    cleanup_verified_at: None,
+                    last_retrieval: None,
+                    created_at: "2026-12-23T20:00:00Z".into(),
+                    ready_at: None,
+                    destroyed_at: None,
+                    updated_at: "2026-12-23T20:00:00Z".into(),
+                    host: target.host.clone(),
+                    assigned_branch: Some(format!("patterm/sb-{short}")),
+                    imported_commit: None,
+                    pushed_commit: None,
+                    pr_url: None,
+                    has_publish_request: None,
+                    unsent_prompts: Vec::new(),
+                    unconfirmed_prompts: Vec::new(),
+                };
+                let summary = super::sandboxes::sandbox_summary_from_workspace(&ws);
+                (Some(ws), Some(summary))
+            } else {
+                (None, None)
+            };
         self.sessions.insert(
             0,
             SessionEntry {
@@ -1531,6 +1616,8 @@ impl AppState {
                 parent_id: None,
                 activity_at: None,
                 goal: None,
+                placement,
+                sandbox: demo_summary,
             },
         );
         self.messages.clear();
@@ -1538,6 +1625,9 @@ impl AppState {
         self.conversation_loading = false;
         self.conversation_error = None;
         self.select_session(&id);
+        if let Some(ws) = demo_sandbox {
+            self.adopt_sandbox_workspace(ws);
+        }
         self.shell.mobile_section = MobileSection::Threads;
         self.close_new_agent();
     }
@@ -6497,6 +6587,8 @@ mod close_tests {
                 parent_id: parent.map(str::to_owned),
                 activity_at: Some("2026-12-14T09:00:00Z".into()),
                 goal: None,
+                placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+                sandbox: None,
             }
         };
         let mut state = AppState::live();

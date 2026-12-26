@@ -102,6 +102,7 @@ async fn start_agent(app: &App, request: Request) -> AppResult<Launched> {
             name: request.name.clone(),
             resume: request.resume.clone(),
             replacing: None,
+            sandbox: None,
         },
     )
     .await?;

@@ -255,6 +255,12 @@ pub struct SessionDto {
     /// The paired host that runs it; absent for this host's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Where this session runs (`local` when omitted). Immutable once created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::sandboxes::SessionPlacement>,
+    /// Compact sandbox lifecycle summary for sandboxed sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::sandboxes::SessionSandboxSummary>,
 }
 
 /// Shown once the turn that asked has finished.

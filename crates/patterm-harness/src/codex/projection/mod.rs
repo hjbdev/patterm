@@ -364,7 +364,12 @@ impl CodexProjection {
         }
         if let Ok(models) = driver.models().await {
             let tier = self.config_tier.clone().flatten();
-            self.controls = views::controls(&models, &snapshot.settings, tier.as_deref());
+            self.controls = views::controls(
+                &models,
+                &snapshot.settings,
+                tier.as_deref(),
+                snapshot.remote,
+            );
         }
     }
 
@@ -806,6 +811,7 @@ mod tests {
             usage: CodexUsage::default(),
             goal: None,
             mcp_failures: Vec::new(),
+            remote: false,
         }
     }
 

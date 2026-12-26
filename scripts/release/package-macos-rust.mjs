@@ -4,7 +4,7 @@
 // packages existing artefacts only. Run on a Mac of the target architecture,
 // after:
 //   RUNE_WEB_OUT=dist/renderer bash ui/scripts/build-web.sh
-//   cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+//   cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service -p patterm-sandbox
 //   cargo build --release --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
 // Usage: node scripts/release/package-macos-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]
 // The app and programs are ad-hoc signed, not notarized.
@@ -19,7 +19,7 @@ const USAGE = 'Usage: package-macos-rust.mjs --version VERSION --repo OWNER/NAME
 const ARCH = process.arch;
 // Shiki's GPL-3.0 grammars and theme must stay out of releases (see package-rust.sh).
 const GPL_SHIKI = /\\?"name\\?"\s*:\s*\\?"(ada|gnuplot|nginx|racket|aurora-x)\\?"/;
-const BINARIES = ['patterm-server', 'patterm-host', 'patterm-mcp', 'patterm-service'];
+const BINARIES = ['patterm-server', 'patterm-host', 'patterm-mcp', 'patterm-service', 'patterm-sandbox-mcp'];
 
 const options = parseArgs(process.argv.slice(2));
 const profile = options.profile ?? 'release';

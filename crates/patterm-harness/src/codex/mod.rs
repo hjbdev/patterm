@@ -33,7 +33,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
-use patterm_protocol::harness_host::{RealtimeAudioChunk, RealtimeStart, RealtimeTransport};
+use patterm_protocol::harness_host::{
+    CodexRemote, RealtimeAudioChunk, RealtimeStart, RealtimeTransport,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -43,6 +45,7 @@ use crate::{
 };
 
 pub use crate::{Admission, AdmitGuard};
+pub use patterm_protocol::harness_host::CodexRemote as RemoteConfig;
 pub use projection::{CodexProjection, PLAN_REQUEST};
 pub use start::identity_file;
 
@@ -89,6 +92,8 @@ pub struct CodexLaunch {
     pub context: String,
     pub settings: CodexSettings,
     pub capture: Option<Capture>,
+    /// When set, bind Codex exclusively to this remote Sprites `exec-server`.
+    pub remote: Option<CodexRemote>,
 }
 
 /// The agent's picks, sent with every turn.
@@ -261,6 +266,8 @@ pub struct CodexSnapshot {
     /// MCP servers that failed to start in the agent's thread, with the
     /// error. Codex retries them on later turns.
     pub mcp_failures: Vec<(String, String)>,
+    /// Whether this session is bound to a remote Sprites sandbox.
+    pub remote: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -376,6 +383,10 @@ pub enum CodexError {
     IdentityInArgv,
     #[error("A Codex launch setting would put MCP credentials on the command line: {0}")]
     InlineMcpSecret(String),
+    #[error("Sandbox policy violation: {0}")]
+    SandboxPolicy(String),
+    #[error("Remote sandbox environment is disconnected: {0}")]
+    SandboxDisconnected(String),
     #[error("Codex app-server could not start: {0}")]
     Start(String),
     #[error("Codex app-server could not start: {0}")]
@@ -456,11 +467,14 @@ struct State {
     events: mpsc::UnboundedSender<Event<CodexEvent>>,
     revision: u64,
     child: Option<Child>,
+    child_exited: Option<oneshot::Receiver<()>>,
+    generation: u64,
     // The WebSocket writer; None on stdio.
     socket: Option<mpsc::UnboundedSender<String>>,
     files: Vec<PathBuf>,
     stderr: String,
     exited: bool,
+    sandbox_violation: Option<String>,
     exit_waiters: Vec<oneshot::Sender<()>>,
     next_id: u64,
     requests: HashMap<u64, oneshot::Sender<Result<Value, RpcFailure>>>,
@@ -482,6 +496,15 @@ struct State {
     models: Option<Value>,
     realtime_wait: Option<RealtimeWait>,
     realtime_stop_wait: Option<oneshot::Sender<()>>,
+    remote: Option<BoundRemote>,
+}
+
+/// Verified sole remote environment bound to this Codex thread.
+/// The bearer token is discarded after `environment/add`.
+#[derive(Debug, Clone)]
+pub(super) struct BoundRemote {
+    pub environment_id: String,
+    pub remote_cwd: String,
 }
 
 struct RealtimeWait {
@@ -519,6 +542,10 @@ impl CodexDriver {
 
     pub fn thread_id(&self) -> String {
         lock(&self.state).thread_id.clone()
+    }
+
+    pub fn is_remote(&self) -> bool {
+        lock(&self.state).remote.is_some()
     }
 
     /// Ends app-server, waiting briefly so a quick restart on the same
@@ -708,6 +735,7 @@ impl State {
             usage: self.usage.clone(),
             goal: self.goal.clone(),
             mcp_failures: self.mcp_failures.clone(),
+            remote: self.remote.is_some(),
         }
     }
 

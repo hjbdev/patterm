@@ -106,7 +106,7 @@ fi
 # Build and stage before the service stops. A failed build leaves it untouched.
 if $DEBUG; then "$SCRIPT_DIR/build.sh" --debug; else "$SCRIPT_DIR/build.sh"; fi
 
-for binary in patterm-server patterm-host patterm-mcp; do
+for binary in patterm-server patterm-host patterm-mcp patterm-ws-daemon patterm-sandbox-mcp; do
   if [[ ! -x "$SCRIPT_DIR/target/$PROFILE/$binary" ]]; then
     fail "target/$PROFILE/$binary was not built"
   fi
@@ -200,7 +200,7 @@ cp "$SCRIPT_DIR/LICENSE" "$SCRIPT_DIR/THIRD_PARTY_NOTICES.md" "$STAGING_ROOT/"
   printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$STAGING_ROOT/BUILD"
 
-for binary in patterm-server patterm-host patterm-mcp; do
+for binary in patterm-server patterm-host patterm-mcp patterm-ws-daemon patterm-sandbox-mcp; do
   install -m 0755 "$SCRIPT_DIR/target/$PROFILE/$binary" "$STAGING_ROOT/target/release/$binary"
 done
 install -m 0755 "$SCRIPT_DIR/ui/target/$PROFILE/patterm-ui" "$STAGING_ROOT/target/release/patterm-ui"

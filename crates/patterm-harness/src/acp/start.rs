@@ -241,7 +241,7 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
         json!({
             "protocolVersion": 1,
             "clientCapabilities": { "elicitation": { "form": {}, "url": {} } },
-            "clientInfo": { "name": "Patterm", "version": "0.9.0" },
+            "clientInfo": { "name": "Patterm", "version": "0.10.0-beta.1" },
         }),
     )
     .await?;

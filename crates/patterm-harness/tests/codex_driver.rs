@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use patterm_harness::codex::{
     CodexDriver, CodexError, CodexEvent, CodexLaunch, CodexPrompt, CodexSettings, CodexStatus,
-    RequestKind, identity_file,
+    RemoteConfig, RequestKind, identity_file,
 };
 use patterm_harness::{Admission, Delivery, Event, PermissionReply};
 use serde_json::{Value, json};
@@ -72,6 +72,9 @@ fn main() -> ExitCode {
             ("realtime_socket_start_error_releases_the_waiter", || {
                 Box::pin(realtime_socket_start_error_releases_the_waiter())
             }),
+            ("remote_sandbox_launch_turn_resume_and_disconnect", || {
+                Box::pin(remote_sandbox_launch_turn_resume_and_disconnect())
+            }),
             (
                 "auto_approval_managed_sets_user_reviewer_and_toggles_live",
                 || Box::pin(auto_approval_managed_sets_user_reviewer_and_toggles_live()),
@@ -107,6 +110,7 @@ fn launch(scratch: &Scratch) -> CodexLaunch {
         context: "Be brief.".into(),
         settings: CodexSettings::default(),
         capture: None,
+        remote: None,
     }
 }
 
@@ -897,6 +901,214 @@ async fn native_subagent_ownership() {
     driver.stop().await;
 }
 
+async fn remote_sandbox_launch_turn_resume_and_disconnect() {
+    let scratch = Scratch::new("codex-remote-sandbox");
+    let bearer = "sandbox-bearer-token-canary";
+    let status_file = scratch.0.join("env-status.txt");
+    std::fs::write(&status_file, "ready").unwrap();
+
+    let remote_launch = |resume_id: Option<&str>, user_mcp: Option<&str>| {
+        let runtime = scratch.0.join("run");
+        let mut env = vec![
+            (support::FAKE.into(), "codex".into()),
+            ("SPRITES_TOKEN".into(), "sprites-secret-canary".into()),
+            ("FLY_API_TOKEN".into(), "fly-secret-canary".into()),
+            (
+                "FAKE_ENV_STATUS_FILE".into(),
+                status_file.display().to_string(),
+            ),
+        ];
+        if let Some(mcp) = user_mcp {
+            env.push(("FAKE_USER_MCP".into(), mcp.into()));
+        }
+        CodexLaunch {
+            executable: support::executable(),
+            cwd: scratch.0.clone(),
+            env,
+            config: Vec::new(),
+            runtime_dir: runtime,
+            identity: None,
+            resume_id: resume_id.map(str::to_owned),
+            context: "Remote Sprites workspace.".into(),
+            settings: CodexSettings {
+                model: Some("gpt-5.4".into()),
+                ..CodexSettings::default()
+            },
+            capture: None,
+            remote: Some(RemoteConfig {
+                environment_id: "sprite-env-1".into(),
+                exec_server_url: "ws://127.0.0.1:41234".into(),
+                auth_bearer_token: bearer.into(),
+                remote_cwd: "/workspace/repo".into(),
+                connect_timeout_ms: Some(20_000),
+            }),
+        }
+    };
+
+    // User-configured host MCP server in config/read is automatically disabled
+    // via app-server restart with `-c mcp_servers.<name>.enabled=false`.
+    let (driver, mut events) = CodexDriver::start(remote_launch(None, Some("user_host_mcp")))
+        .await
+        .unwrap();
+    assert!(driver.is_remote());
+    assert!(driver.snapshot().remote);
+
+    // Bearer token must never appear in argv; SPRITES_TOKEN/FLY_API_TOKEN must be stripped;
+    // host plugins and user MCP server must be disabled.
+    let argv = std::fs::read_to_string(scratch.0.join("argv.json")).unwrap();
+    assert!(!argv.contains(bearer), "{argv}");
+    assert!(
+        argv.contains("sandbox_mode=\\\"workspace-write\\\""),
+        "{argv}"
+    );
+    assert!(argv.contains("\"--disable\",\"plugins\""), "{argv}");
+    assert!(argv.contains("\"--disable\",\"remote_plugin\""), "{argv}");
+    assert!(argv.contains("\"--disable\",\"apps\""), "{argv}");
+    assert!(argv.contains("\"--disable\",\"hooks\""), "{argv}");
+    assert!(
+        argv.contains("mcp_servers.user_host_mcp.enabled=false"),
+        "{argv}"
+    );
+    // Restart after detecting user host MCP uses a distinct generation socket path.
+    assert!(argv.contains("/sock3") || argv.contains("/sock2"), "{argv}");
+    let leaked_env = std::fs::read_to_string(scratch.0.join("leaked-env.txt")).unwrap();
+    assert_eq!(leaked_env, "none");
+
+    // Host /shell and local host images fail closed.
+    assert!(matches!(
+        driver.shell("ls").await,
+        Err(CodexError::SandboxPolicy(_))
+    ));
+    assert!(matches!(
+        driver
+            .prompt(CodexPrompt {
+                text: "look".into(),
+                images: vec![scratch.0.join("host.png")],
+                ..CodexPrompt::default()
+            })
+            .await,
+        Err(CodexError::SandboxPolicy(_))
+    ));
+
+    // Normal remote turn succeeds while environment/status == ready.
+    let turn = driver.prompt(prompt("remote hello")).await.unwrap();
+    assert_eq!(turn_completed(&mut events).await["turn"]["id"], turn);
+
+    // An approval targeting a non-remote environment (e.g. "local") is
+    // auto-declined without surfacing to the user, while a remote-scoped
+    // approval still routes normally for interactive user confirmation.
+    let turn = driver
+        .prompt(prompt("remote local-env-approval"))
+        .await
+        .unwrap();
+    let event = next(&mut events, |event| {
+        notification(event, "fake/answered").is_some()
+    })
+    .await;
+    let answered = notification(&event, "fake/answered").unwrap();
+    assert_eq!(answered["result"]["decision"], "decline");
+    assert!(driver.snapshot().pending.is_empty());
+    assert_eq!(turn_completed(&mut events).await["turn"]["id"], turn);
+
+    let turn = driver
+        .prompt(prompt("remote sprite-env-approval"))
+        .await
+        .unwrap();
+    let CodexEvent::Opened(opened) =
+        next(&mut events, |event| matches!(event, CodexEvent::Opened(_))).await
+    else {
+        unreachable!();
+    };
+    assert_eq!(opened.params["environmentId"], "sprite-env-1");
+    driver
+        .answer_permission(&opened.id, &PermissionReply::Once)
+        .unwrap();
+    let event = next(&mut events, |event| {
+        notification(event, "fake/answered").is_some()
+    })
+    .await;
+    let answered = notification(&event, "fake/answered").unwrap();
+    assert_eq!(answered["result"]["decision"], "accept");
+    assert_eq!(turn_completed(&mut events).await["turn"]["id"], turn);
+
+    // Simulate remote exec-server disconnect: next turn must fail closed without local fallback.
+    std::fs::write(&status_file, "disconnected").unwrap();
+    let err = driver
+        .prompt(prompt("after disconnect"))
+        .await
+        .expect_err("disconnected remote must fail closed");
+    assert!(matches!(err, CodexError::SandboxDisconnected(_)), "{err:?}");
+    driver.stop().await;
+
+    // Starting while disconnected fails closed before opening any thread.
+    let err = CodexDriver::start(remote_launch(None, None))
+        .await
+        .err()
+        .expect("start while disconnected must fail");
+    assert!(matches!(err, CodexError::SandboxDisconnected(_)), "{err:?}");
+
+    // Dotted user MCP server name that cannot be disabled via CLI `-c` fails closed.
+    std::fs::write(&status_file, "ready").unwrap();
+    let err = CodexDriver::start(remote_launch(None, Some("my.dotted.mcp")))
+        .await
+        .err()
+        .expect("undisableable dotted host MCP must fail closed");
+    assert!(matches!(err, CodexError::SandboxPolicy(_)), "{err:?}");
+
+    // Reconnect and verify native resume replaces [local, sprite] via
+    // thread/settings/update and confirms sole remote environment via thread/read.
+    let (resumed, mut events) = CodexDriver::start(remote_launch(Some("thread-remote-ok"), None))
+        .await
+        .unwrap();
+    assert_eq!(resumed.thread_id(), "thread-remote-ok");
+    let turn = resumed.prompt(prompt("resumed hello")).await.unwrap();
+    assert_eq!(turn_completed(&mut events).await["turn"]["id"], turn);
+    resumed.stop().await;
+
+    // If resume's thread/read fails to confirm sole remote environments, start fails closed.
+    let err = CodexDriver::start(remote_launch(Some("thread-remote-unconfirmed"), None))
+        .await
+        .err()
+        .expect("unconfirmed remote resume must fail closed");
+    assert!(matches!(err, CodexError::SandboxPolicy(_)), "{err:?}");
+
+    // Early mcpServer/startupStatus/updated during thread/start must fail
+    // start() immediately with SandboxPolicy naming the server, never leaking
+    // Ok() + "Codex app-server is not running" on the next RPC.
+    let mut early_mcp_launch = remote_launch(None, None);
+    early_mcp_launch
+        .env
+        .push(("FAKE_EARLY_MCP".into(), "leaked_host_mcp".into()));
+    let err = CodexDriver::start(early_mcp_launch)
+        .await
+        .err()
+        .expect("early host MCP startup must fail start() immediately");
+    assert!(
+        matches!(&err, CodexError::SandboxPolicy(msg) if msg.contains("leaked_host_mcp")),
+        "{err:?}"
+    );
+
+    // Early exit before initialize preserves safe stderr detail (and redacts bearer token).
+    let stderr_file = scratch.0.join("early-exit-stderr.txt");
+    std::fs::write(
+        &stderr_file,
+        format!("fatal startup diagnostic token={bearer}"),
+    )
+    .unwrap();
+    let mut exit_launch = remote_launch(None, None);
+    exit_launch.env.push((
+        "FAKE_EXIT_STDERR_FILE".into(),
+        stderr_file.display().to_string(),
+    ));
+    let err = CodexDriver::start(exit_launch)
+        .await
+        .err()
+        .expect("early exit must fail start()");
+    let msg = err.to_string();
+    assert!(msg.contains("fatal startup diagnostic"), "{msg}");
+    assert!(!msg.contains(bearer), "{msg}");
+}
+
 /// The fake app-server.
 mod fake {
     use std::collections::HashMap;
@@ -912,8 +1124,26 @@ mod fake {
     type Out = mpsc::UnboundedSender<Value>;
 
     pub fn run() {
+        if let Ok(path) = std::env::var("FAKE_EXIT_STDERR_FILE") {
+            let msg = std::fs::read_to_string(path).unwrap_or_default();
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
         let args: Vec<String> = std::env::args().skip(1).collect();
         std::fs::write("argv.json", serde_json::to_string(&args).unwrap()).unwrap();
+        let leaked = ["SPRITES_TOKEN", "FLY_API_TOKEN", "PATTERM_SPRITES_TOKEN"]
+            .into_iter()
+            .filter(|name| std::env::var_os(name).is_some())
+            .collect::<Vec<_>>();
+        std::fs::write(
+            "leaked-env.txt",
+            if leaked.is_empty() {
+                "none".to_owned()
+            } else {
+                leaked.join(",")
+            },
+        )
+        .unwrap();
         let listen = args
             .iter()
             .position(|arg| arg == "--listen")
@@ -959,6 +1189,8 @@ mod fake {
         client_ids: Vec<String>,
         // Turns announced late, and whether they have started yet.
         late: HashMap<String, bool>,
+        added_envs: HashMap<String, String>,
+        thread_envs: HashMap<String, Value>,
     }
 
     fn notify(out: &Out, method: &str, params: Value) {
@@ -998,6 +1230,10 @@ mod fake {
                 notify(out, "fake/answered", json!({ "result": message["result"] }));
                 if id == 900 {
                     completed(out, "thread-1", "turn-approve", "completed");
+                } else if id == 903 {
+                    completed(out, "thread-1", "turn-remote-local-approval", "completed");
+                } else if id == 904 {
+                    completed(out, "thread-1", "turn-remote-sprite-approval", "completed");
                 }
             }
             return;
@@ -1005,7 +1241,60 @@ mod fake {
         let params = &message["params"];
         match method {
             "initialize" | "thread/inject_items" => reply(json!({})),
-            "thread/start" => reply(json!({ "thread": { "id": "thread-1" } })),
+            "environment/add" => {
+                let env_id = params["environmentId"].as_str().unwrap().to_owned();
+                assert!(
+                    params["authBearerToken"]
+                        .as_str()
+                        .is_some_and(|token| !token.is_empty()),
+                    "environment/add must carry authBearerToken"
+                );
+                state
+                    .lock()
+                    .unwrap()
+                    .added_envs
+                    .insert(env_id, params["execServerUrl"].as_str().unwrap().to_owned());
+                reply(json!({}));
+            }
+            "environment/info" => {
+                let env_id = params["environmentId"].as_str().unwrap();
+                assert!(state.lock().unwrap().added_envs.contains_key(env_id));
+                reply(json!({ "environmentId": env_id, "os": "linux" }));
+            }
+            "environment/status" => {
+                let status = std::env::var("FAKE_ENV_STATUS_FILE")
+                    .ok()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .map(|text| text.trim().to_owned())
+                    .unwrap_or_else(|| "ready".to_owned());
+                reply(json!({ "status": status }));
+            }
+            "thread/start" => {
+                if let Ok(name) = std::env::var("FAKE_EARLY_MCP") {
+                    notify(
+                        out,
+                        "mcpServer/startupStatus/updated",
+                        json!({
+                            "threadId": "thread-1",
+                            "name": name,
+                            "status": "starting"
+                        }),
+                    );
+                }
+                let mut thread = json!({ "id": "thread-1" });
+                if let Some(envs) = params.get("environments") {
+                    assert_eq!(params["ephemeral"], false);
+                    assert_eq!(params["sandbox"], "workspace-write");
+                    assert_eq!(params["model"], "gpt-5.4");
+                    thread["environments"] = envs.clone();
+                    state
+                        .lock()
+                        .unwrap()
+                        .thread_envs
+                        .insert("thread-1".into(), envs.clone());
+                }
+                reply(json!({ "thread": thread, "sandbox": { "type": "workspaceWrite" } }));
+            }
             "thread/resume" => {
                 let thread = params["threadId"].as_str().unwrap();
                 let message = format!("no rollout found for thread id {thread}");
@@ -1022,13 +1311,84 @@ mod fake {
                             "error": { "code": -32000, "message": message },
                         }));
                     }
-                    _ => reply(json!({ "thread": { "id": thread } })),
+                    "thread-remote-unconfirmed" => {
+                        let leaked = json!([
+                            { "environmentId": "local", "cwd": "/tmp" },
+                            { "environmentId": "sprite-env-1", "cwd": "/tmp" }
+                        ]);
+                        state
+                            .lock()
+                            .unwrap()
+                            .thread_envs
+                            .insert(thread.to_owned(), leaked.clone());
+                        reply(json!({ "thread": { "id": thread, "environments": leaked } }));
+                    }
+                    _ => {
+                        // Mirror Codex 0.179.0: thread/resume returns [local, sprite]
+                        // until thread/settings/update replaces sticky environments.
+                        let initial = json!([
+                            { "environmentId": "local", "cwd": "/tmp" },
+                            { "environmentId": "sprite-env-1", "cwd": "/tmp" }
+                        ]);
+                        state
+                            .lock()
+                            .unwrap()
+                            .thread_envs
+                            .insert(thread.to_owned(), initial.clone());
+                        reply(json!({
+                            "thread": { "id": thread, "environments": initial },
+                            "sandbox": { "type": "workspaceWrite" }
+                        }));
+                    }
                 }
+            }
+            "thread/settings/update" => {
+                let thread = params["threadId"].as_str().unwrap();
+                assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
+                assert_eq!(
+                    params["sandboxPolicy"]["writableRoots"],
+                    json!(["/workspace/repo", "/workspace/repo/.git"])
+                );
+                assert_eq!(params["sandboxPolicy"]["networkAccess"], false);
+                if thread != "thread-remote-unconfirmed"
+                    && let Some(envs) = params.get("environments")
+                {
+                    state
+                        .lock()
+                        .unwrap()
+                        .thread_envs
+                        .insert(thread.to_owned(), envs.clone());
+                }
+                reply(json!({}));
+            }
+            "thread/read" => {
+                let thread = params["threadId"].as_str().unwrap_or_default();
+                let parent = match thread {
+                    "child_a" | "child_b" | "child_c" => Some("thread-1"),
+                    "grand" => Some("child_a"),
+                    "thread-other" => Some("other-parent"),
+                    _ => None,
+                };
+                let mut body = json!({ "id": thread, "parentThreadId": parent });
+                if let Some(envs) = state.lock().unwrap().thread_envs.get(thread).cloned() {
+                    body["environments"] = envs;
+                }
+                reply(json!({ "thread": body }));
             }
             "thread/goal/get" => {
                 reply(json!({ "goal": { "objective": "ship it", "status": "active" } }))
             }
-            "config/read" => reply(json!({"config": {}})),
+            "config/read" => {
+                let mut config = json!({});
+                if let Ok(name) = std::env::var("FAKE_USER_MCP") {
+                    let disable_flag = format!("mcp_servers.{name}.enabled=false");
+                    let disabled = std::env::args().any(|arg| arg == disable_flag);
+                    config["mcp_servers"] = json!({
+                        name: { "command": "/bin/true", "enabled": !disabled }
+                    });
+                }
+                reply(json!({ "config": config }));
+            }
             "model/list" => reply(json!({"data": [{
                 "id": "astra", "model": "gpt-6.3-astra",
                 "supportedReasoningEfforts": [{"reasoningEffort":"high"}, {"reasoningEffort":"ultra"}]
@@ -1041,18 +1401,6 @@ mod fake {
                     std::thread::sleep(std::time::Duration::from_millis(40));
                 }
                 reply(json!({"data": [{"itemId":"cmd", "processId":"pid"}]}));
-            }
-            "thread/read" => {
-                let thread = params["threadId"].as_str().unwrap_or_default();
-                let parent = match thread {
-                    "child_a" | "child_b" | "child_c" => Some("thread-1"),
-                    "grand" => Some("child_a"),
-                    "thread-other" => Some("other-parent"),
-                    _ => None,
-                };
-                reply(json!({
-                    "thread": { "id": thread, "parentThreadId": parent }
-                }));
             }
             "thread/items/list" => {
                 if params["threadId"] == "child_a" {
@@ -1152,10 +1500,23 @@ mod fake {
                     assert_eq!(params["model"], "gpt-6.3-astra");
                     assert_eq!(params["effort"], "persistent");
                 }
+                let thread_id = params["threadId"].as_str().unwrap_or("thread-1").to_owned();
                 let text = params["input"][0]["text"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
+                if text == "remote hello" || text == "resumed hello" {
+                    assert_eq!(params["environments"][0]["environmentId"], "sprite-env-1");
+                    assert_eq!(params["environments"][0]["cwd"], "/workspace/repo");
+                    assert_eq!(params["model"], "gpt-5.4");
+                    assert_eq!(params["approvalPolicy"], "on-request");
+                    assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
+                    assert_eq!(
+                        params["sandboxPolicy"]["writableRoots"],
+                        json!(["/workspace/repo", "/workspace/repo/.git"])
+                    );
+                    assert_eq!(params["sandboxPolicy"]["networkAccess"], false);
+                }
                 let turn = {
                     let mut fake = state.lock().unwrap();
                     fake.turns += 1;
@@ -1164,11 +1525,15 @@ mod fake {
                     }
                     if text == "approve" || text == "abandon" {
                         format!("turn-{text}")
+                    } else if text == "remote local-env-approval" {
+                        "turn-remote-local-approval".into()
+                    } else if text == "remote sprite-env-approval" {
+                        "turn-remote-sprite-approval".into()
                     } else {
                         format!("turn-{}", fake.turns)
                     }
                 };
-                turn_start(state, out, &text, &turn, &id);
+                turn_start(state, out, &thread_id, &text, &turn, &id);
             }
             _ => {
                 let _ = out.send(json!({ "id": id, "error": { "code": -32601, "message": format!("unknown {method}") } }));
@@ -1176,30 +1541,56 @@ mod fake {
         }
     }
 
-    fn turn_start(state: &Arc<Mutex<Fake>>, out: &Out, text: &str, turn: &str, id: &Value) {
+    fn turn_start(
+        state: &Arc<Mutex<Fake>>,
+        out: &Out,
+        thread: &str,
+        text: &str,
+        turn: &str,
+        id: &Value,
+    ) {
         let reply = || {
             let _ = out.send(json!({ "id": id, "result": { "turn": { "id": turn } } }));
         };
-        let thread = "thread-1";
+        let thread = thread.to_owned();
         match text {
             "race" => {
-                started(out, thread, turn);
-                completed(out, thread, turn, "completed");
+                started(out, &thread, turn);
+                completed(out, &thread, turn, "completed");
                 reply();
             }
             "late start" => {
                 state.lock().unwrap().late.insert(turn.to_owned(), false);
                 reply();
-                let (state, out, turn) = (state.clone(), out.clone(), turn.to_owned());
+                let (state, out, thread, turn) =
+                    (state.clone(), out.clone(), thread, turn.to_owned());
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     state.lock().unwrap().late.insert(turn.clone(), true);
-                    started(&out, thread, &turn);
+                    started(&out, &thread, &turn);
                 });
+            }
+            "remote local-env-approval" | "remote sprite-env-approval" => {
+                reply();
+                started(out, &thread, turn);
+                let (request, env_id) = if text == "remote local-env-approval" {
+                    (903, "local")
+                } else {
+                    (904, "sprite-env-1")
+                };
+                let _ = out.send(json!({
+                    "id": request,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {
+                        "threadId": thread,
+                        "environmentId": env_id,
+                        "command": "git commit -m test",
+                    }
+                }));
             }
             "approve" | "abandon" | "unknown request" => {
                 reply();
-                started(out, thread, turn);
+                started(out, &thread, turn);
                 let (request, method) = match text {
                     "approve" => (900, "item/commandExecution/requestApproval"),
                     "abandon" => (901, "item/fileChange/requestApproval"),
@@ -1207,12 +1598,12 @@ mod fake {
                 };
                 let _ = out.send(json!({ "id": request, "method": method, "params": { "threadId": thread, "command": "ls" } }));
                 if text == "abandon" {
-                    completed(out, thread, turn, "completed");
+                    completed(out, &thread, turn, "completed");
                 }
             }
             "native agents" => {
                 reply();
-                started(out, thread, turn);
+                started(out, &thread, turn);
                 let spawn_started = |id: &str, prompt: &str| {
                     json!({
                         "type": "collabAgentToolCall",
@@ -1494,18 +1885,18 @@ mod fake {
                         "item": { "type": "agentMessage", "id": "answer", "text": "Parent final answer" }
                     }),
                 );
-                completed(out, thread, turn, "completed");
+                completed(out, &thread, turn, "completed");
             }
             "subagent" => {
                 reply();
-                started(out, thread, turn);
+                started(out, &thread, turn);
                 notify(
                     out,
                     "thread/started",
                     json!({ "thread": { "id": "child-1", "parentThreadId": thread } }),
                 );
                 started(out, "child-1", "child-turn");
-                completed(out, thread, turn, "completed");
+                completed(out, &thread, turn, "completed");
                 let out = out.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1514,17 +1905,17 @@ mod fake {
             }
             "compact" => {
                 reply();
-                started(out, thread, turn);
+                started(out, &thread, turn);
                 notify(out, "thread/compacted", json!({ "threadId": thread }));
-                completed(out, thread, turn, "completed");
+                completed(out, &thread, turn, "completed");
             }
             _ => {
                 reply();
                 // Announced a moment after the reply, as a model call takes.
-                let (out, turn) = (out.clone(), turn.to_owned());
+                let (out, thread, turn) = (out.clone(), thread, turn.to_owned());
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    started(&out, thread, &turn);
+                    started(&out, &thread, &turn);
                     notify(
                         &out,
                         "item/completed",
@@ -1535,7 +1926,7 @@ mod fake {
                         "thread/tokenUsage/updated",
                         json!({ "threadId": thread, "tokenUsage": { "last": { "totalTokens": 1200 }, "total": { "inputTokens": 1000, "outputTokens": 200 } } }),
                     );
-                    completed(&out, thread, &turn, "completed");
+                    completed(&out, &thread, &turn, "completed");
                 });
             }
         }

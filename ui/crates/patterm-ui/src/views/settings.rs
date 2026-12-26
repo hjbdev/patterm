@@ -9,6 +9,7 @@
 
 pub mod figures;
 mod history;
+mod sandboxes;
 mod usage;
 
 use patterm_protocol::harnesses::HarnessId;
@@ -158,7 +159,7 @@ fn slash_focuses_search(st: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     if !slash || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || st.settings_text_focused() {
         return false;
     }
-    if st.settings.has_modal_open() {
+    if st.has_blocking_modal() {
         return false;
     }
     st.settings_focus_search();
@@ -378,6 +379,7 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::McpServers => &icons::PLUG,
         SettingsSection::Hosts => &icons::SERVER,
         SettingsSection::RemoteAccess => &icons::KEY_ROUND,
+        SettingsSection::Sandboxes => &icons::CUBE,
         SettingsSection::About => &icons::INFO,
         SettingsSection::Telemetry => &icons::ACTIVITY,
     }
@@ -474,6 +476,15 @@ fn nav_hint(s: &AppState, section: SettingsSection) -> Option<String> {
             Some("Update".into())
         }
         SettingsSection::RemoteAccess => st.access.nav_hint(st.remote.as_ref()).map(str::to_owned),
+        SettingsSection::Sandboxes => st.sandboxes.view.as_ref().and_then(|v| {
+            if v.active_count > 0 {
+                Some(v.active_count.to_string())
+            } else if v.settings.enabled {
+                Some("On".into())
+            } else {
+                None
+            }
+        }),
         _ => None,
     }
 }
@@ -601,6 +612,12 @@ fn panel(
             None,
             access::remote_sections(s, fit, k, layer),
         ),
+        SettingsSection::Sandboxes => (
+            "Sandboxes",
+            sandboxes::DESCRIPTION,
+            None,
+            sandboxes::sections(s, k, fit),
+        ),
         SettingsSection::StatusLabels => (
             "Status labels",
             "A status label says why an agent is waiting, such as for a review or for CI. Agents pin one on themselves while they wait, and you can pin one from an agent's menu.",
@@ -679,6 +696,7 @@ fn panel(
             s.settings.updates.error.clone().or_else(|| s.settings.error.clone())
         }
         SettingsSection::Telemetry => s.settings.telemetry.error.clone(),
+        SettingsSection::Sandboxes => s.settings.sandboxes.error.clone(),
         _ => s.settings.error.clone(),
     };
     settings_panel(section, title, description, actions, error, sections, fit)
@@ -1876,6 +1894,7 @@ pub fn mount_modals(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     presets::preset_dialog(s, k, mobile, layer);
     mcp::mount_dialogs(s, k, mobile, layer);
     updates::mount_dialog(s, k, mobile, layer);
+    sandboxes::mount_modals(s, k, mobile, layer);
     confirm(s, k, mobile, layer);
     super::host_edit::mount_modals(s, k, mobile, layer);
 }

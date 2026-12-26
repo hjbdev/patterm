@@ -14,6 +14,10 @@ impl<const MIN: u8, const MAX: u8> Bounded<MIN, MAX> {
         assert!(MIN <= value && value <= MAX, "default outside its range");
         Self(value)
     }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
 }
 
 impl<'de, const MIN: u8, const MAX: u8> Deserialize<'de> for Bounded<MIN, MAX> {

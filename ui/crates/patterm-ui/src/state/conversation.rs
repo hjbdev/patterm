@@ -14,6 +14,7 @@ use patterm_protocol::conversation::{
     Snapshot, Task, TaskStatus, Usage, UsageLimit,
 };
 use patterm_protocol::notifications::CloseRequestDecision;
+use patterm_protocol::sandboxes::{SandboxState, SandboxWorkspace, SessionPlacement};
 use rune::{FileDialogError, FileDialogOptions, FileHandle, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{ComboboxState, SelectState};
@@ -425,6 +426,10 @@ pub struct ConversationUiState {
     pub(crate) older: OlderRows,
     pub snapshot: Option<Snapshot>,
     pub(super) snapshot_owner: Option<String>,
+    /// Immutable session placement reported by `AgentConversation`.
+    pub placement: Option<SessionPlacement>,
+    /// Full sandbox workspace state reported by `AgentConversation` or `/api/sandboxes`.
+    pub sandbox: Option<Box<SandboxWorkspace>>,
     pub(super) subscription: String,
     pub(super) control_seen: bool,
     pub(crate) reading: bool,
@@ -1086,6 +1091,7 @@ pub fn queue_label(item: &QueuedMessage) -> &'static str {
     match item.reason.as_deref() {
         Some("compact") => "After compaction",
         Some("review") => "After review",
+        Some("provisioning") | Some("sandbox") => "When sandbox is ready",
         _ => "Waiting",
     }
 }
@@ -1962,6 +1968,16 @@ impl AppState {
         if !self.can_change()
             || !self.conversation_controlling()
             || self.conversation.send_failure(message_id).is_none()
+            || self.active_conversation_sandbox().is_some_and(|info| {
+                matches!(
+                    info.state,
+                    SandboxState::Failed
+                        | SandboxState::Cancelled
+                        | SandboxState::Cancelling
+                        | SandboxState::Destroyed
+                        | SandboxState::Destroying
+                )
+            })
         {
             return;
         }
@@ -2076,10 +2092,59 @@ impl AppState {
     }
 
     pub(crate) fn on_agent_send_failed(&mut self, message_id: &str, error: String) {
-        let Some((ui, _)) = self.outgoing_owner(message_id) else {
+        if self.conversation.optimistic.contains_key(message_id) {
+            self.conversation.optimistic.insert(message_id.to_owned(), Some(error));
+            let non_ready_sandbox = self
+                .active_conversation_sandbox()
+                .is_some_and(|info| info.state != SandboxState::Ready);
+            if non_ready_sandbox
+                && self.composer.text.trim().is_empty()
+                && let Some(text) = self
+                    .messages
+                    .iter()
+                    .find(|row| row.id == message_id)
+                    .map(|row| row.text.clone())
+                    .filter(|t| !t.trim().is_empty())
+            {
+                self.composer = TextEdit::new(text);
+            }
+            return;
+        }
+        let Some((session_id, rejected_text)) = self
+            .drafts
+            .iter_mut()
+            .find(|(_, d)| d.ui.optimistic.contains_key(message_id))
+            .map(|(sid, d)| {
+                d.ui.optimistic.insert(message_id.to_owned(), Some(error));
+                let text = d
+                    .outgoing
+                    .iter()
+                    .find(|row| row.id == message_id)
+                    .map(|row| row.text.clone())
+                    .filter(|t| !t.trim().is_empty());
+                (sid.clone(), text)
+            })
+        else {
             return;
         };
-        ui.optimistic.insert(message_id.to_owned(), Some(error));
+        let non_ready_sandbox = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.sandbox.as_ref())
+            .is_some_and(|sb| sb.state != SandboxState::Ready)
+            || self
+                .sandboxes
+                .workspaces
+                .values()
+                .any(|ws| ws.session_id == session_id && ws.state != SandboxState::Ready);
+        if non_ready_sandbox
+            && let Some(text) = rejected_text
+            && let Some(draft) = self.drafts.get_mut(&session_id)
+            && draft.editor.text.trim().is_empty()
+        {
+            draft.editor = TextEdit::new(text);
+        }
     }
 
     /// Stop the running turn.
@@ -2319,7 +2384,12 @@ impl AppState {
     }
 
     /// The agent's process has stopped (Vue `ended`).
+    /// A sandbox that is actively provisioning accepts prompts immediately (`DeliveryOutcome::Held`)
+    /// and is never treated as ended.
     pub fn conversation_ended(&self) -> bool {
+        if self.active_session_is_provisioning_sandbox() {
+            return false;
+        }
         self.active_session().is_some_and(|s| session_ended(&s.status))
     }
 
@@ -2349,8 +2419,18 @@ impl AppState {
     }
 
     /// Resume a stopped agent's conversation in a new process (`agentWrite('restart')`).
+    /// For sandboxed sessions, routes explicitly through sandbox resume (never local fallback).
     pub fn restart_agent(&mut self) {
         if self.conversation.restarting || !self.can_change() {
+            return;
+        }
+        if let Some(info) = self.active_conversation_sandbox() {
+            if !info.can_resume {
+                return;
+            }
+            self.conversation.recovery_error = None;
+            self.conversation.restarting = true;
+            self.sandbox_resume(&info.sandbox_id);
             return;
         }
         self.conversation.recovery_error = None;
@@ -3011,6 +3091,23 @@ impl AppState {
         let slid = self.rows_before(&conv.snapshot);
         let from_saved = self.messages.is_empty() && !slid.is_empty();
         self.conversation.task_output = conv.capabilities.as_ref().map(|c| c.features.task_output);
+        if conv.placement.is_some() {
+            self.conversation.placement = conv.placement;
+        }
+        if let Some(ws) = conv.sandbox {
+            let fetch_git = self.conn == ConnState::Live
+                && ws.source_kind == patterm_protocol::sandboxes::SandboxSourceKind::GitBundle
+                && !self.sandboxes.git_statuses.contains_key(&ws.id)
+                && !self.sandboxes.git_loading.contains(&ws.id);
+            let git_id = ws.id.clone();
+            let git_host = ws.host.clone();
+            self.conversation.placement = Some(SessionPlacement::Sandbox);
+            self.conversation.sandbox = Some(Box::new(ws.clone()));
+            self.sandboxes.upsert_workspace(ws);
+            if fetch_git {
+                self.sandbox_git_fetch(&git_id, git_host.as_deref());
+            }
+        }
         let older = &mut self.conversation.older;
         if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
             *older = OlderRows::default();
@@ -3982,7 +4079,18 @@ impl AppState {
     }
 
     /// Whether this agent can be resumed or restarted here (Vue `canRestart`).
+    /// Destroyed, cancelled, or non-resumable sandboxes cannot restart locally.
     pub fn can_restart_agent(&self) -> bool {
+        if let Some(info) = self.active_conversation_sandbox() {
+            return info.can_resume
+                && !matches!(
+                    info.state,
+                    SandboxState::Destroyed
+                        | SandboxState::Destroying
+                        | SandboxState::Cancelled
+                        | SandboxState::Cancelling
+                );
+        }
         self.active_session().is_some()
     }
 
@@ -5906,6 +6014,8 @@ mod upload_tests {
             harness: "opencode".into(),
             snapshot,
             capabilities: None,
+            placement: None,
+            sandbox: None,
         });
     }
 

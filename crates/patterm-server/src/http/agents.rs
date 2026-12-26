@@ -98,6 +98,32 @@ async fn launch(
     relayed: Option<Extension<Relayed>>,
     ApiJson(input): ApiJson<LaunchAgent>,
 ) -> AppResult<Json<LaunchedAgent>> {
+    if input.placement == Some(patterm_protocol::sandboxes::SessionPlacement::Sandbox) {
+        let launched = crate::sandboxes::lifecycle::launch(
+            &app,
+            patterm_protocol::sandboxes::LaunchSandboxAgent {
+                harness: input.harness,
+                preset: input.preset,
+                model: input.model,
+                reasoning: input.reasoning,
+                service_tier: input.service_tier,
+                project_id: input.project_id,
+                worktree_id: input.worktree_id,
+                name: input.name,
+                initial_prompt: input.initial_prompt,
+                initial_attachments: input.initial_attachments,
+            },
+        )
+        .await?;
+        return Ok(Json(LaunchedAgent {
+            session_id: launched.session_id,
+            process_id: launched.process_id,
+            harness: launched.harness,
+            name: launched.name,
+            placement: Some(launched.placement),
+            sandbox_id: Some(launched.sandbox_id),
+        }));
+    }
     let preset = trimmed("preset", input.preset, 160)?;
     let model = trimmed("model", input.model, 160)?;
     let reasoning = trimmed("reasoning", input.reasoning, 60)?;
@@ -161,6 +187,8 @@ async fn launch(
         process_id: launched.process_id,
         harness: launched.harness,
         name: launched.name,
+        placement: None,
+        sandbox_id: None,
     }))
 }
 

@@ -412,6 +412,11 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             )
             .children(host.as_deref().map(components::host_badge))
             .children(
+                s.active_conversation_sandbox()
+                    .as_ref()
+                    .map(|info| super::sandboxes::header_pill(info, k, mobile)),
+            )
+            .children(
                 s.conversation
                     .snapshot()
                     .is_some_and(|snap| snap.auto_managed == Some(true))
@@ -1992,6 +1997,8 @@ mod tests {
                 harness: "claude".into(),
                 capabilities: None,
                 snapshot: snapshot.clone(),
+                placement: None,
+                sandbox: None,
             };
             rt.update(move |s, _| s.apply_conversation(conv));
             settle(&mut rt);

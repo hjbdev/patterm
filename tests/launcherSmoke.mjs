@@ -109,7 +109,7 @@ exit 1`);
 
     for (const profile of ['debug', 'release']) {
       makeServerStub(profile, 'v1');
-      for (const bin of ['patterm-host', 'patterm-mcp']) {
+      for (const bin of ['patterm-host', 'patterm-mcp', 'patterm-ws-daemon', 'patterm-sandbox-mcp']) {
         executable(path.join(source, `target/${profile}/${bin}`), `echo ${profile}-${bin}`);
       }
       executable(path.join(source, `ui/target/${profile}/patterm-ui`), `echo ${profile}-patterm-ui`);

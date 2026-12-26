@@ -136,7 +136,8 @@ macro_rules! candidates {
                and processes.asking is null
                and sessions.exited_at is null
                and sessions.resume_id is not null
-               and sessions.harness is not null",
+               and sessions.harness is not null
+               and sessions.placement = 'local'",
             $extra
         )
     };

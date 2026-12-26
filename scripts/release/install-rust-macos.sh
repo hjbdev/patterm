@@ -332,7 +332,7 @@ NEW="$STAGING/$NAME"
 for file in BUILD dist/renderer/index.html scripts/minisign.pub scripts/install-release.sh Patterm.app/Contents/MacOS/patterm-ui; do
   [[ -f "$NEW/$file" ]] || fail "the package is missing $file"
 done
-for file in patterm-server patterm-host patterm-mcp patterm-service; do
+for file in patterm-server patterm-host patterm-mcp patterm-service patterm-sandbox-mcp; do
   [[ -x "$NEW/target/release/$file" ]] || fail "the package is missing $file"
 done
 [[ "$(build_version "$NEW")" == "$VERSION" ]] || fail 'the package BUILD does not name the release version'

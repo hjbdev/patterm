@@ -327,14 +327,14 @@ jobs:
         if: needs.changes.outputs.windows_rust == 'true'
         run: |
           if ($env:GITHUB_REF -eq 'refs/heads/main') {
-            cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-server -- -D warnings
+            cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-sandbox -p patterm-server -- -D warnings
           } else {
             cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-mcp-shim -- -D warnings
           }
       - if: needs.changes.outputs.windows_rust == 'true'
         run: cargo test --locked --lib --tests -p patterm-platform -p patterm-service
       - if: needs.changes.outputs.windows_rust == 'true'
-        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service -p patterm-sandbox
       - name: Run the service
         if: needs.changes.outputs.windows_rust == 'true'
         run: |
@@ -469,7 +469,7 @@ jobs:
         if: needs.changes.outputs.macos_server == 'true' && matrix.arch == 'arm64'
         run: |
           if [[ "$GITHUB_REF" == 'refs/heads/main' ]]; then
-            cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-server -p patterm-terminal -- -D warnings
+            cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-sandbox -p patterm-server -p patterm-terminal -- -D warnings
           else
             cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-mcp-shim -- -D warnings
           fi
@@ -482,7 +482,7 @@ jobs:
       # Also after a failed test: a real install says more than one.
       - name: Build server binaries
         if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' }}
-        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service -p patterm-sandbox
       - name: Build the native Rune desktop app
         if: ${{ !cancelled() && needs.changes.outputs.macos_ui == 'true' }}
         run: |

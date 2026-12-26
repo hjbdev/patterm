@@ -5,10 +5,29 @@ use super::*;
 impl State {
     pub(super) fn receive_system(&mut self, system: &SystemFrame) {
         if let Some(mode) = &system.permission_mode {
+            if self.launch.remote.is_some()
+                && matches!(mode.as_str(), "bypassPermissions" | "auto" | "dontAsk")
+            {
+                self.fail_sandbox_policy(format!(
+                    "Claude entered disallowed permissionMode '{mode}' in Sprites sandbox"
+                ));
+                return;
+            }
             self.controls.mode = native_mode(mode);
             self.emit(ClaudeEvent::Controls);
         }
         let SystemEvent::Known(kind) = &system.event else {
+            if let SystemEvent::Other(value) = &system.event
+                && value.get("subtype").and_then(Value::as_str) == Some("init")
+                && let Some(remote) = self.launch.remote.clone()
+            {
+                if let Err(reason) =
+                    validate_remote_system_init(value, system.permission_mode.as_deref(), &remote)
+                {
+                    self.fail_sandbox_policy(reason);
+                }
+                return;
+            }
             self.count_unhandled(format!("system/{}", system.event.subtype()));
             return;
         };
@@ -721,6 +740,97 @@ impl State {
         self.request_settings();
         self.emit(ClaudeEvent::Controls);
     }
+
+    pub(super) fn fail_sandbox_policy(&mut self, reason: String) {
+        self.sandbox_violation = Some(reason.clone());
+        if let Some(child) = &self.child {
+            child.terminate();
+        }
+        self.status_detail = Some(reason.clone());
+        self.end_process(true, Some(reason));
+    }
+}
+
+/// Validates Claude's `system` `init` frame for a remote Sprites sandbox:
+/// zero forbidden/unexpected host tools, no bypass permission mode, and the
+/// sole expected remote MCP server connected.
+pub(super) fn validate_remote_system_init(
+    init: &Value,
+    permission_mode: Option<&str>,
+    remote: &ClaudeRemote,
+) -> Result<(), String> {
+    let mode = permission_mode.or_else(|| init.get("permissionMode").and_then(Value::as_str));
+    if let Some(mode) = mode
+        && matches!(mode, "bypassPermissions" | "auto" | "dontAsk")
+    {
+        return Err(format!(
+            "FAIL-CLOSED: Claude reported disallowed permissionMode '{mode}' in Sprites sandbox"
+        ));
+    }
+    let tools = init.get("tools").and_then(Value::as_array).ok_or_else(|| {
+        "FAIL-CLOSED: Claude system init omitted tools array; refusing unverified sandbox"
+            .to_owned()
+    })?;
+    for entry in tools {
+        let Some(tool) = entry.as_str() else {
+            return Err("FAIL-CLOSED: non-string tool entry in Claude system init".to_owned());
+        };
+        if is_forbidden_host_builtin(tool) {
+            return Err(format!(
+                "FAIL-CLOSED: forbidden host built-in tool '{tool}' appeared in Claude system init"
+            ));
+        }
+        if !is_remote_mcp_tool(tool, &remote.server_name) {
+            return Err(format!(
+                "FAIL-CLOSED: unexpected tool '{tool}' outside remote MCP server '{}' in Claude system init",
+                remote.server_name
+            ));
+        }
+        if remote.read_only && is_mutating_remote_tool(tool, &remote.server_name) {
+            return Err(format!(
+                "FAIL-CLOSED: mutating remote tool '{tool}' appeared in read-only Sprites sandbox"
+            ));
+        }
+    }
+    let mcp_servers = init
+        .get("mcp_servers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            "FAIL-CLOSED: Claude system init omitted mcp_servers; refusing unverified sandbox"
+                .to_owned()
+        })?;
+    let mut remote_connected = false;
+    for server in mcp_servers {
+        let name = server
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let status = server
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if name != remote.server_name {
+            return Err(format!(
+                "FAIL-CLOSED: unexpected MCP server '{name}' loaded in Sprites sandbox (only '{}' allowed)",
+                remote.server_name
+            ));
+        }
+        if status == "connected" {
+            remote_connected = true;
+        } else {
+            return Err(format!(
+                "FAIL-CLOSED: remote MCP server '{}' is '{status}' instead of connected",
+                remote.server_name
+            ));
+        }
+    }
+    if !remote_connected {
+        return Err(format!(
+            "FAIL-CLOSED: remote MCP server '{}' missing from Claude system init",
+            remote.server_name
+        ));
+    }
+    Ok(())
 }
 
 // Claude reports manual mode under its older name.
@@ -855,6 +965,7 @@ mod tests {
                 effort: None,
                 auto_approval_managed: false,
                 capture: None,
+                remote: None,
             },
             weak: Weak::new(),
             events,
@@ -892,6 +1003,8 @@ mod tests {
             spawn_tool_agent: ToolOwners::default(),
             usage: ClaudeUsage::default(),
             unhandled: BTreeMap::new(),
+            sandbox_violation: None,
+            checking_remote_requests: HashSet::new(),
         }
     }
 

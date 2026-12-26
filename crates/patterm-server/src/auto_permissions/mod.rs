@@ -460,7 +460,7 @@ impl AutoPermissions {
             "select s.id as session_id, s.process_id, s.harness, s.session_role
              from sessions s
              join processes p on p.id = s.process_id
-             where p.status = 'running' and s.exited_at is null",
+             where p.status = 'running' and s.exited_at is null and s.placement != 'sandbox'",
         )
         .fetch_all(app.db.read())
         .await

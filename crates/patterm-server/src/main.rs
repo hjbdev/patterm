@@ -438,6 +438,9 @@ async fn serve() -> anyhow::Result<u8> {
         .reconcile(&app, held)
         .await
         .context("reconciling agents failed")?;
+    patterm_server::sandboxes::lifecycle::reconcile(&app)
+        .await
+        .context("reconciling sandboxes failed")?;
     // Timers start once both processes and agents are reconciled, so restored
     // watchers see them as they are and overdue callbacks can deliver cleanly.
     app.timers
@@ -547,6 +550,7 @@ async fn serve() -> anyhow::Result<u8> {
     app.automations.shut_down();
     app.bots.shut_down();
     app.discord.shut_down();
+    app.sandboxes.shutdown();
     let drained = tokio::join!(
         tokio::time::timeout(DRAIN, app.routines.drain()),
         tokio::time::timeout(DRAIN, app.automations.drain()),

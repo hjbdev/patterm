@@ -922,11 +922,13 @@ fn mutation(shared: &SharedHttp, cmd: NetCommand) -> impl Future<Output = ()> + 
 
 /// A launch waits for the harness host to boot the CLI, which can take minutes
 /// on a project's first OpenCode start. Palette commands include restarting every
-/// agent and stopping them all to quit. Every other mutation keeps the default.
+/// agent and stopping them all to quit, and sandbox lifecycle/Git mutations talk
+/// to remote Sprites or host Git/PR CLIs. Every other mutation keeps the default.
 fn mutation_timeout(method: &reqwest::Method, path: &str) -> Option<Duration> {
     let route = path.split('?').next().unwrap_or_default();
     (method == reqwest::Method::POST
-        && matches!(route, "/api/agents" | "/api/history/resume" | "/api/commands/run"))
+        && (matches!(route, "/api/agents" | "/api/history/resume" | "/api/commands/run")
+            || route.starts_with("/api/sandboxes/")))
     .then_some(LAUNCH_TIMEOUT)
 }
 

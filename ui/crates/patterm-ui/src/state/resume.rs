@@ -1595,6 +1595,8 @@ mod tests {
             native_agents: Vec::new(),
             activity_at: Some("2026-12-17T10:00:00Z".into()),
             goal: None,
+            placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+            sandbox: None,
         }];
         app.selected_session_id = Some("session_running".into());
         app.tab = Tab::Conversation;
@@ -1750,6 +1752,8 @@ mod tests {
             native_agents: Vec::new(),
             activity_at: Some("2026-12-17T10:00:00Z".into()),
             goal: None,
+            placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+            sandbox: None,
         });
         app.resume_after_sync();
         assert_eq!(app.selected_session_id.as_deref(), Some("desk:session_new"));

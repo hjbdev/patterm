@@ -92,6 +92,11 @@ pub fn register(registry: &mut Registry) {
         )
         .destructive()
         .handle(async |call: Call, args: ProcessId| {
+            if call.caller.is_sandboxed(&call.app.db).await? {
+                return Err(AppError::refused(
+                    "Sandboxed agents cannot restart local host processes",
+                ));
+            }
             let process_id = call
                 .caller
                 .process_for(&call.app.db, &args.process_id)
@@ -290,6 +295,11 @@ async fn request(app: &App, method: &str, process_id: &str, params: Value) -> Ap
 }
 
 async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(AppError::refused(
+            "Sandboxed agents cannot spawn local host processes",
+        ));
+    }
     let caller = &call.caller;
     if caller.is_bot()
         && args
@@ -702,6 +712,11 @@ fn key_text(key: &str) -> String {
 }
 
 async fn send_input(call: Call, args: SendInput) -> AppResult<Value> {
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(AppError::refused(
+            "Sandboxed agents cannot send input to local host processes",
+        ));
+    }
     let process_id = call
         .caller
         .process_for(&call.app.db, &args.process_id)

@@ -2,11 +2,12 @@
 //! on our shared `components::modal` (`rune_kit::Dialog`), `components::forms`
 //! (`SegmentedControl`, `Checkbox`, `Button`), and `components::searchable_select` (`Combobox`).
 
+use patterm_protocol::sandboxes::SessionPlacement;
 use rune::{El, col, row, text};
 use rune_kit::{ComboboxOption, Kit, Placement, TextArea, TextInput};
 
 use crate::components::{self, forms};
-use crate::ds::icons;
+use crate::ds::{self, icons, ty};
 use crate::state::hosts::HostList;
 use crate::state::{AppState, ConnState};
 use crate::views::host_picker;
@@ -100,6 +101,8 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
     );
     let choose_worktree = |st: &mut AppState, val: &str, _: &mut rune::Tx| {
         st.shell.launch_worktree = (!val.is_empty()).then(|| val.to_owned());
+        st.sandboxes.clear_eligibility();
+        st.ensure_launch_sandbox_eligibility();
     };
     let wt_picker = components::searchable_select(
         "launch-worktree-picker",
@@ -119,11 +122,62 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         mobile.then(|| s.sheet_bottom_inset()),
     );
 
+    let show_run_on = s.launch_shows_run_on();
+    let sandbox_block = s.launch_sandbox_block_reason();
+    let c = ds::c();
+    let run_on_field = show_run_on.then(|| {
+        let placement = s.resolved_launch_placement();
+        let idx = match placement {
+            SessionPlacement::Local => 0,
+            SessionPlacement::Sandbox => 1,
+        };
+        let ctrl = forms::segmented(
+            &["Local", "New sandbox"],
+            Some(idx),
+            "Run on",
+            false,
+            |st: &mut AppState, i, _| {
+                st.choose_launch_placement(if i == 1 {
+                    SessionPlacement::Sandbox
+                } else {
+                    SessionPlacement::Local
+                });
+            },
+        )
+        .key("launch-run-on-row");
+        let mut field = col()
+            .key("launch-run-on")
+            .w_full()
+            .gap(6.0)
+            .child(forms::field_label("Run on"))
+            .child(ctrl);
+        if let Some(reason) = sandbox_block.as_deref() {
+            field = field.child(
+                text(reason.to_owned())
+                    .key("launch-run-on-block")
+                    .role("alert")
+                    .font(ty::caption())
+                    .color(c.warning)
+                    .wrap(),
+            );
+        } else if let Some(hint) = s.launch_sandbox_ready_hint() {
+            field = field.child(
+                text(hint)
+                    .key("launch-run-on-hint")
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        }
+        field
+    });
+
     let body = col()
         .key("launch-form")
         .w_full()
         .gap(12.0)
         .child(col().w_full().gap(6.0).child(forms::field_label("Target")).child(target_picker))
+        .children(run_on_field)
         .child(
             col().w_full().gap(6.0).child(forms::field_label(&harness_field)).child(
                 if available.is_empty() {
@@ -171,10 +225,12 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
             forms::primary_button(
                 if s.shell.launch_pending {
                     "Launching…"
+                } else if s.resolved_launch_placement() == SessionPlacement::Sandbox {
+                    "Launch sandbox"
                 } else {
                     "Launch"
                 },
-                s.shell.launch_pending || available.is_empty(),
+                s.shell.launch_pending || available.is_empty() || sandbox_block.is_some(),
                 |st: &mut AppState| st.launch_agent(),
                 k,
             )

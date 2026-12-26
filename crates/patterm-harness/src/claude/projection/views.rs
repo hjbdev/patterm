@@ -340,7 +340,7 @@ pub(super) fn tasks(tasks: &[ClaudeTask], workflow_details: &HashMap<String, Str
         .collect()
 }
 
-pub(super) fn controls(state: &ClaudeControls, salt: Uuid) -> Controls {
+pub(super) fn controls(state: &ClaudeControls, salt: Uuid, remote: bool) -> Controls {
     let commands: Vec<NativeCommand> = state
         .commands
         .iter()
@@ -386,7 +386,7 @@ pub(super) fn controls(state: &ClaudeControls, salt: Uuid) -> Controls {
         selectors: [
             Some(model_selector(state, &models)),
             effort_selector(state, current),
-            Some(mode_selector(state, current)),
+            Some(mode_selector(state, current, remote)),
         ]
         .into_iter()
         .flatten()
@@ -487,17 +487,18 @@ fn effort_selector(state: &ClaudeControls, current: Option<&Value>) -> Option<Co
     Some(selector("effort", "Effort", value, options))
 }
 
-// Claude Code marks the models that can run in auto mode. When Patterm Auto
-// mode manages approvals, hide native auto-approval modes (`auto`,
+// Claude Code marks the models that can run in auto mode. Sandboxed sessions
+// and Patterm Auto mode hide native auto-approval modes (`auto`,
 // `acceptEdits`, `dontAsk`) so Claude only runs in `manual` or `plan`.
-fn mode_selector(state: &ClaudeControls, current: Option<&Value>) -> ControlSelector {
-    let auto = !state.auto_approval_managed
+fn mode_selector(state: &ClaudeControls, current: Option<&Value>, remote: bool) -> ControlSelector {
+    let restricted = remote || state.auto_approval_managed;
+    let auto = !restricted
         && (current.is_none_or(|model| model.get("supportsAutoMode") == Some(&Value::Bool(true)))
             || state.mode == "auto");
     let options = MODES
         .iter()
         .filter(|(value, _)| {
-            if state.auto_approval_managed {
+            if restricted {
                 matches!(*value, "manual" | "plan")
             } else {
                 *value != "auto" || auto

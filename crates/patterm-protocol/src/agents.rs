@@ -20,6 +20,12 @@ pub struct AgentConversation {
     /// What the harness's adapter supports, when Patterm knows the harness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<crate::harnesses::AgentCapabilities>,
+    /// Where this session runs (`local` when omitted). Immutable once created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::sandboxes::SessionPlacement>,
+    /// Sandbox workspace state for sandboxed sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::sandboxes::SandboxWorkspace>,
     pub snapshot: Snapshot,
 }
 
@@ -370,6 +376,9 @@ pub struct LaunchAgent {
     /// Uploaded files sent with the first message, at most 20.
     #[serde(default)]
     pub initial_attachments: Vec<AgentAttachment>,
+    /// Where the session runs: `local` (default when omitted) or `sandbox`.
+    #[serde(default)]
+    pub placement: Option<crate::sandboxes::SessionPlacement>,
 }
 
 /// The agent a launch started.
@@ -379,6 +388,10 @@ pub struct LaunchedAgent {
     pub process_id: String,
     pub harness: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::sandboxes::SessionPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
 }
 
 /// `patterm:agent:new`: a fresh conversation with an agent's harness,

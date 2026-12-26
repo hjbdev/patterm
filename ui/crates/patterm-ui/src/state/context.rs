@@ -4743,6 +4743,8 @@ mod tests {
             native_agents: Vec::new(),
             activity_at: None,
             goal: None,
+            placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+            sandbox: None,
         };
         let mut ended = session.clone();
         ended.id = "sess_ended".into();

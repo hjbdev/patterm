@@ -50,6 +50,7 @@ pub struct Restarts {
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 struct Source {
+    placement: String,
     session_id: String,
     project_id: String,
     harness: String,
@@ -172,6 +173,18 @@ async fn restart(
                 "This agent is not a restartable Integrated agent: {process_id}"
             ))
         })?;
+    if source.placement == "sandbox" {
+        let resumed =
+            crate::sandboxes::lifecycle::resume_by_process(app, process_id, project_id, force)
+                .await?;
+        return Ok(AgentRestarted {
+            session_id: resumed.session_id,
+            process_id: resumed.process_id,
+            harness: resumed.harness,
+            name: resumed.name,
+            replaced_process_id: resumed.replaced_process_id,
+        });
+    }
     if let Some(refusal) = refusal(&source) {
         return Err(refused(refusal));
     }
@@ -325,6 +338,7 @@ async fn source_row(
 ) -> AppResult<Option<Source>> {
     Ok(sqlx::query_as::<_, Source>(concat!(
         "select sessions.id as session_id, sessions.project_id, sessions.harness,
+           sessions.placement,
            sessions.model, sessions.reasoning, sessions.service_tier, sessions.cwd,
            sessions.worktree_id, sessions.resume_id, sessions.session_role,
            sessions.title_set_by_user, sessions.display_name, sessions.last_title,

@@ -21,6 +21,9 @@ impl View {
             return value;
         };
         qualify_id_field(self, fields, "processId");
+        if let Some(sandbox) = fields.get_mut("sandbox") {
+            qualify_sandbox_workspace(self, sandbox);
+        }
         if let Some(snapshot) = fields.get_mut("snapshot").and_then(Value::as_object_mut)
             && let Some(Value::Array(messages)) = snapshot.get_mut("messages")
         {
@@ -132,6 +135,32 @@ fn qualify_message(view: &View, value: &mut Value) {
             }
         }
     }
+}
+
+fn qualify_sandbox_workspace(view: &View, value: &mut Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    for key in ["id", "sessionId", "processId", "worktreeId"] {
+        qualify_id_field(view, fields, key);
+    }
+    if let Some(Value::String(project)) = fields.get_mut("projectId") {
+        *project = view.qualify_project(project);
+    }
+    if let Some(retrieval) = fields
+        .get_mut("lastRetrieval")
+        .and_then(Value::as_object_mut)
+    {
+        qualify_id_field(view, retrieval, "id");
+        qualify_id_field(view, retrieval, "sandboxId");
+        if let Some(req) = retrieval
+            .get_mut("publishRequest")
+            .and_then(Value::as_object_mut)
+        {
+            qualify_id_field(view, req, "retrievalId");
+        }
+    }
+    fields.insert("host".to_owned(), Value::String(view.peer.clone()));
 }
 
 fn qualify_archived_message(view: &View, value: &mut Value) {

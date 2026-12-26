@@ -123,7 +123,7 @@ jobs:
         run: rustup update stable --no-self-update
       - name: Build the Rust release binaries
         run: |
-          cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim
+          cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-sandbox
           cargo test --release --locked -p patterm-terminal
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -132,6 +132,8 @@ jobs:
             target/release/patterm-server
             target/release/patterm-host
             target/release/patterm-mcp
+            target/release/patterm-ws-daemon
+            target/release/patterm-sandbox-mcp
           if-no-files-found: error
           retention-days: 1
 
@@ -183,7 +185,7 @@ jobs:
       - name: Package
         run: |
           # Artifacts lose the executable bit.
-          chmod +x target/release/patterm-{server,host,mcp} ui/target/release/patterm-ui
+          chmod +x target/release/patterm-{server,host,mcp,ws-daemon,sandbox-mcp} ui/target/release/patterm-ui
           scripts/release/package-rust.sh --version "${VERSION#v}" --arch ${{ matrix.arch }} --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -224,7 +226,7 @@ jobs:
         run: rustup update stable --no-self-update
       - name: Build the Rust release binaries
         run: |
-          cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+          cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service -p patterm-sandbox
           cargo test --release --locked -p patterm-terminal
       - name: Build the native Rune desktop app
         run: |

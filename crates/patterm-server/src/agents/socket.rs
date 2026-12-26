@@ -372,7 +372,68 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
 
 impl Agents {
     /// The conversation with Patterm's held prompts in its queue.
+    /// Also serves a provisioning or persisted sandbox conversation before the
+    /// remote harness attaches so Rune can display live progress and queued prompts.
     pub async fn conversation(&self, app: &App, process_id: &str) -> AppResult<AgentConversation> {
+        if self.session_of(process_id).is_none()
+            && let Some(workspace) =
+                crate::sandboxes::store::get_workspace_for_process(&app.db, process_id).await?
+        {
+            let queue = self.held_queue(&app.db, process_id).await?;
+            let status = match workspace.state {
+                patterm_protocol::sandboxes::SandboxState::Provisioning
+                | patterm_protocol::sandboxes::SandboxState::Cancelling
+                | patterm_protocol::sandboxes::SandboxState::Destroying => {
+                    patterm_protocol::conversation::DeliveryStatus::Working
+                }
+                patterm_protocol::sandboxes::SandboxState::Failed => {
+                    patterm_protocol::conversation::DeliveryStatus::Error
+                }
+                _ => patterm_protocol::conversation::DeliveryStatus::Idle,
+            };
+            let snapshot = patterm_protocol::conversation::Snapshot {
+                revision: 0,
+                status,
+                messages: Vec::new(),
+                status_detail: workspace
+                    .error
+                    .clone()
+                    .or_else(|| workspace.status_message.clone()),
+                permissions: Vec::new(),
+                questions: Vec::new(),
+                forms: Vec::new(),
+                usage: None,
+                history_cursor: None,
+                tasks: Vec::new(),
+                queue,
+                goal: None,
+                controls: Default::default(),
+                last_turn_boundary_at: None,
+                mcp_failures: Vec::new(),
+                history_unavailable: None,
+                auto_managed: None,
+                auto_reviewing: None,
+                auto_approved: Vec::new(),
+            };
+            let harness = workspace.harness.as_str().to_owned();
+            let capabilities = Some(patterm_protocol::harnesses::AgentCapabilities::of(
+                workspace.harness,
+            ));
+            let epoch = format!(
+                "sandbox:{}:{}",
+                workspace.state.as_str(),
+                workspace.phase.as_str()
+            );
+            return Ok(AgentConversation {
+                process_id: process_id.to_owned(),
+                epoch,
+                harness,
+                capabilities,
+                placement: Some(patterm_protocol::sandboxes::SessionPlacement::Sandbox),
+                sandbox: Some(workspace),
+                snapshot,
+            });
+        }
         let start = std::time::Instant::now();
         let subscribed = self.conversation_snapshot(app, process_id).await?;
         let read = start.elapsed();
@@ -396,6 +457,13 @@ impl Agents {
         let harness = self.harness_of(process_id).unwrap_or_default();
         let capabilities = patterm_protocol::harnesses::HarnessId::parse(&harness)
             .map(patterm_protocol::harnesses::AgentCapabilities::of);
+        let sandbox = crate::sandboxes::store::get_workspace_for_process(&app.db, process_id)
+            .await
+            .ok()
+            .flatten();
+        let placement = sandbox
+            .as_ref()
+            .map(|_| patterm_protocol::sandboxes::SessionPlacement::Sandbox);
         let elapsed = start.elapsed();
         tracing::debug!(
             target: "patterm::thread_load",
@@ -412,6 +480,8 @@ impl Agents {
             epoch: subscribed.epoch,
             harness,
             capabilities,
+            placement,
+            sandbox,
             snapshot,
         })
     }

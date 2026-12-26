@@ -3,6 +3,7 @@
 use crate::activity::AgentActivity;
 use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role, Task, TaskStatus};
 use patterm_protocol::projects::ProjectKind;
+use patterm_protocol::sandboxes::{SessionPlacement, SessionSandboxSummary};
 use patterm_protocol::snooze::AgentSnooze;
 use patterm_protocol::status_labels::StatusLabelColor;
 use patterm_protocol::tool_family::ToolFamily;
@@ -166,6 +167,10 @@ pub struct SessionEntry {
     pub activity_at: Option<String>,
     /// One line from the latest automatic recap (`ContextHeader.vue` goal line).
     pub goal: Option<String>,
+    /// Where this session runs (`Local` or `Sandbox`). Immutable once created.
+    pub placement: SessionPlacement,
+    /// Compact sandbox lifecycle summary when `placement == SessionPlacement::Sandbox`.
+    pub sandbox: Option<SessionSandboxSummary>,
 }
 
 impl SessionEntry {

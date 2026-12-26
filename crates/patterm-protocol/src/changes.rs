@@ -18,4 +18,5 @@ pub enum ChangeTopic {
     Secrets,
     Layout,
     Feed,
+    Sandboxes,
 }

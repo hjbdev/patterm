@@ -25,6 +25,8 @@ pub mod project_folders;
 pub mod project_logo;
 pub mod project_pages;
 pub mod routines;
+pub mod sandboxes;
+pub mod sandboxes_git;
 pub mod secrets;
 pub mod settings;
 pub mod sidebar;
@@ -205,6 +207,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     sidebar::mount_project_dialogs(s, kit, mobile, &mut layer);
     launch::mount_confirm(s, kit, mobile, &mut layer);
     settings::mount_modals(s, kit, mobile, &mut layer);
+    sandboxes::mount_modals(s, kit, mobile, &mut layer);
     routines::mount_dialogs(s, kit, mobile, &mut layer);
     secrets::mount_dialog(s, kit, mobile, &mut layer);
     context_sidebar::mount_link_edit(s, kit, mobile, &mut layer);
@@ -4623,6 +4626,8 @@ mod verification {
                 epoch: "live".into(),
                 harness: "codex".into(),
                 capabilities: None,
+                placement: None,
+                sandbox: None,
                 snapshot,
             };
             rt.update(|s, _| {
@@ -4840,6 +4845,8 @@ mod verification {
                         messages: all[rows].to_vec(),
                         ..snapshot.clone()
                     },
+                    placement: None,
+                    sandbox: None,
                 };
             rt.update(|s, _| {
                 s.attach_net(crate::net::NetClient::connect(

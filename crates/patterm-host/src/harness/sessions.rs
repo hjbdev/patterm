@@ -361,9 +361,7 @@ impl Registry {
         let started = tokio::spawn(async move {
             match launch {
                 patterm_protocol::harness_host::Launch::Claude(launch) => {
-                    super::claude::start(launch, context)
-                        .await
-                        .map_err(StartRefusal::message)
+                    super::claude::start(launch, context).await
                 }
                 patterm_protocol::harness_host::Launch::Codex(launch) => {
                     super::codex::start(launch, context).await

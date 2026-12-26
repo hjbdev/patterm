@@ -111,6 +111,9 @@ fn placeholder(s: &AppState, ended: bool) -> String {
     if s.goal_mode() {
         return "Describe when the work is done…".into();
     }
+    if s.active_session_is_provisioning_sandbox() {
+        return "Message agent (queued until sandbox is ready)…".into();
+    }
     let mut parts = vec!["Message agent"];
     if s.mentionable() {
         parts.push("type @ for agents");

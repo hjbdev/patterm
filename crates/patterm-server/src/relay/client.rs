@@ -192,7 +192,43 @@ fn client_reply(view: &View, path: &str, reply: Value) -> Value {
         "/api/projects/{project}/media" => view.qualify_media_list(reply),
         "/api/projects/{project}/media/{sha256}" => reply,
         "/api/search" => view.qualify_search(reply),
-        _ => view.qualify(reply),
+        _ => {
+            let mut qualified = view.qualify(reply);
+            stamp_sandbox_hosts(&mut qualified, &view.peer, path);
+            qualified
+        }
+    }
+}
+
+fn stamp_sandbox_hosts(value: &mut Value, peer: &str, path: &str) {
+    let stamp_one = |obj: &mut Map<String, Value>| {
+        let is_workspace = obj.get("providerLabel").is_some() && obj.get("spriteName").is_some();
+        let is_git_status = obj.get("sandboxId").is_some()
+            && obj.get("assignedBranch").is_some()
+            && obj.get("repoPath").is_some();
+        if is_workspace || is_git_status {
+            obj.insert("host".to_owned(), Value::String(peer.to_owned()));
+        }
+    };
+    if !path.starts_with("/api/sandboxes") {
+        return;
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    stamp_one(obj);
+    if let Some(sandbox) = obj.get_mut("sandbox").and_then(Value::as_object_mut) {
+        stamp_one(sandbox);
+    }
+    if let Some(status) = obj.get_mut("status").and_then(Value::as_object_mut) {
+        stamp_one(status);
+    }
+    if let Some(items) = obj.get_mut("sandboxes").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(item_obj) = item.as_object_mut() {
+                stamp_one(item_obj);
+            }
+        }
     }
 }
 
@@ -329,7 +365,14 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
 fn is_record_segment(name: &str) -> bool {
     matches!(
         name,
-        "project" | "process" | "worktree" | "conversation" | "sha256" | "bot"
+        "project"
+            | "process"
+            | "worktree"
+            | "conversation"
+            | "sha256"
+            | "bot"
+            | "sandbox"
+            | "retrieval"
     )
 }
 

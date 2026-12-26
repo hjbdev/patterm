@@ -22,6 +22,7 @@ mod processes;
 mod projects;
 mod remote;
 mod routines;
+mod sandboxes;
 mod search;
 mod secrets;
 mod session;
@@ -152,6 +153,7 @@ pub fn router_with_channels(app: App) -> (Router, Vec<String>) {
         .merge(context::routes())
         .merge(timers::routes())
         .merge(routines::routes())
+        .merge(sandboxes::routes())
         .merge(automations::routes())
         .merge(harnesses::routes())
         .merge(search::routes())

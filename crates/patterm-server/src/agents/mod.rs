@@ -1197,11 +1197,12 @@ impl Agents {
         struct SessionMeta {
             harness: String,
             session_role: String,
+            placement: String,
             cwd: Option<String>,
             project_name: Option<String>,
         }
         let meta = sqlx::query_as::<_, SessionMeta>(
-            "select s.harness, s.session_role, coalesce(s.cwd, p.cwd) as cwd, pr.name as project_name
+            "select s.harness, s.session_role, s.placement, coalesce(s.cwd, p.cwd) as cwd, pr.name as project_name
              from sessions s
              left join processes p on p.id = s.process_id
              left join projects pr on pr.id = s.project_id
@@ -1215,6 +1216,9 @@ impl Agents {
         let Some(meta) = meta else {
             return;
         };
+        if meta.placement == "sandbox" {
+            return;
+        }
         let worktrees: Vec<String> = sqlx::query_scalar(
             "select w.path from session_worktrees sw
              join worktrees w on w.id = sw.worktree_id
@@ -1245,14 +1249,16 @@ impl Agents {
         if settings.mode != patterm_protocol::auto_permissions::AutoPermissionMode::On {
             return false;
         }
-        let row: Option<(String, String)> =
-            sqlx::query_as("select harness, session_role from sessions where id = ?")
+        let row: Option<(String, String, String)> =
+            sqlx::query_as("select harness, session_role, placement from sessions where id = ?")
                 .bind(session_id)
                 .fetch_optional(app.db.read())
                 .await
                 .ok()
                 .flatten();
-        row.is_some_and(|(harness, role)| settings.evaluates_harness(&harness, &role))
+        row.is_some_and(|(harness, role, placement)| {
+            placement != "sandbox" && settings.evaluates_harness(&harness, &role)
+        })
     }
 
     /// Sends an automatic one-time (`Once`) approval reply from the central
@@ -1308,6 +1314,31 @@ impl Agents {
     /// resumable. A host that refuses to stop leaves the agent running. An
     /// agent with no live session only has its rows ended.
     pub async fn stop(&self, app: &App, process_id: &str) -> AppResult<()> {
+        // If this process is a provisioning sandbox, trigger provisioning
+        // cancellation so no remote Sprite is orphaned; if ready, close only
+        // the server-side bridge without destroying the remote Sprite (destroy
+        // is always explicit with confirmation).
+        if let Ok(Some(sandbox)) =
+            crate::sandboxes::store::find_row_by_process(&app.db, process_id).await
+        {
+            if sandbox.state == "provisioning" {
+                let _send_guard = self.hold_send_chain(process_id).await;
+                let _ = crate::sandboxes::store::close_admission_and_archive_prompts(
+                    &app.db,
+                    &sandbox.id,
+                    process_id,
+                    patterm_protocol::sandboxes::SandboxState::Cancelling,
+                    patterm_protocol::sandboxes::SandboxPhase::Cancelling,
+                    "Cancelling provisioning and cleaning up sandbox",
+                    None,
+                    sandbox.sprite_created == 0,
+                )
+                .await;
+                drop(_send_guard);
+                app.sandboxes.trigger_cancel(&sandbox.id);
+            }
+            app.sandboxes.close_bridge(&sandbox.id);
+        }
         // A hibernated agent has no CLI to stop. This waits for a hibernate
         // or wake in flight, so the two never cross.
         if let Some(session_id) = self.end_hibernation(&app.db, process_id).await? {

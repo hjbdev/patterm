@@ -47,6 +47,7 @@ pub mod relay;
 pub mod remote;
 pub mod routines;
 pub mod runtime_lock;
+pub mod sandboxes;
 pub mod search;
 pub mod secrets;
 pub mod service;

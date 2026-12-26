@@ -218,7 +218,7 @@ impl ClaudeProjection {
             tasks: views::tasks(&driver.tasks, &self.workflow_details),
             queue: Vec::new(),
             goal,
-            controls: views::controls(&driver.controls, self.salt),
+            controls: views::controls(&driver.controls, self.salt, driver.remote),
             last_turn_boundary_at: driver.last_turn_boundary_at.map(iso),
             mcp_failures: Vec::new(),
             history_unavailable: None,
@@ -250,7 +250,7 @@ impl ClaudeProjection {
 
     /// The composer's selectors and commands, as the snapshot has them.
     pub fn controls(&self, driver: &ClaudeSnapshot) -> crate::projection::Controls {
-        views::controls(&driver.controls, self.salt)
+        views::controls(&driver.controls, self.salt, driver.remote)
     }
 
     /// The live state of a workflow task, by task id or by run id, for the

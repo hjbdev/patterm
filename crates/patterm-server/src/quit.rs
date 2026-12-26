@@ -27,6 +27,7 @@ pub async fn quit(app: &App) -> AppResult<()> {
         ));
     }
     processes::mark_all_stopped(&app.db).await?;
+    app.sandboxes.shutdown();
     app.discord.shut_down();
     app.timers.cancel_all(app).await?;
     // A client that hears this says Patterm stopped. One reconnecting before

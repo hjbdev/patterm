@@ -44,7 +44,7 @@ pub fn register(registry: &mut Registry) {
         )
         .reads()
         .handle(async |call: Call, _args: NoArgs| {
-            local_only(&call)?;
+            local_only(&call).await?;
             let session = call
                 .app
                 .secrets
@@ -116,20 +116,25 @@ fn api_key() -> SecretKind {
     SecretKind::ApiKey
 }
 
-/// Secrets belong to agents on this host, never another host's.
-fn local_only(call: &Call) -> AppResult<()> {
+/// Secrets belong to local agents on this host, never another host's or
+/// sandboxed agents.
+async fn local_only(call: &Call) -> AppResult<()> {
     if call.caller.session_role == "remote" {
-        Err(AppError::refused(
+        return Err(AppError::refused(
             "Secrets belong to agents on their own host",
-        ))
-    } else {
-        Ok(())
+        ));
     }
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(AppError::refused(
+            "Sandboxed agents cannot use host-local secrets or secret_run",
+        ));
+    }
+    Ok(())
 }
 
 async fn request(call: Call, args: RequestArgs) -> AppResult<Value> {
     let tool = "secret_request";
-    local_only(&call)?;
+    local_only(&call).await?;
     let purpose = js_trim(&args.purpose).to_owned();
     if purpose.is_empty() {
         return Err(invalid(tool, "purpose must be at least 1 character"));
@@ -256,7 +261,7 @@ fn default_run_seconds() -> i64 {
 
 async fn run(call: Call, args: RunArgs) -> AppResult<runner::RunResult> {
     let tool = "secret_run";
-    local_only(&call)?;
+    local_only(&call).await?;
     if !(1..=20_000).contains(&args.command.encode_utf16().count()) {
         return Err(invalid(
             tool,
@@ -338,7 +343,7 @@ struct WriteArgs {
 
 async fn write(call: Call, args: WriteArgs) -> AppResult<Value> {
     let tool = "secret_write";
-    local_only(&call)?;
+    local_only(&call).await?;
     if !(1..=4096).contains(&args.path.encode_utf16().count()) {
         return Err(invalid(tool, "path must be between 1 and 4096 characters"));
     }
