@@ -382,6 +382,7 @@ pub(super) async fn check_remote_socket_connected_async(
     ))
 }
 
+#[cfg(unix)]
 fn parse_remote_status_reply(line: &str) -> Result<(), ClaudeError> {
     let reply: Value = serde_json::from_str(line.trim()).map_err(|error| {
         ClaudeError::SandboxDisconnected(format!(
