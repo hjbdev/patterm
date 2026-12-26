@@ -28,7 +28,9 @@ jobs:
       rust_server: ${{ steps.changes.outputs.rust_server }}
       rust_ui: ${{ steps.changes.outputs.rust_ui }}
       windows_rust: ${{ steps.changes.outputs.windows_rust }}
+      windows_ui: ${{ steps.changes.outputs.windows_ui }}
       macos_server: ${{ steps.changes.outputs.macos_server }}
+      macos_ui: ${{ steps.changes.outputs.macos_ui }}
       macos_rust: ${{ steps.changes.outputs.macos_rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,7 +40,7 @@ jobs:
         run: |
           arm='{"arch":"arm64","runner":"macos-15"}'
           intel='{"arch":"x64","runner":"macos-15-intel"}'
-          rust_server=true rust_ui=true windows_rust=true macos_server=true
+          rust_server=true rust_ui=true windows_rust=true windows_ui=true macos_server=true macos_ui=true
           macos_rust="[$arm,$intel]"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
@@ -49,11 +51,17 @@ jobs:
             rust_ui=false
             # Everything the client compiles in from outside ui/.
             if changed '^(ui/|crates/patterm-protocol/|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then rust_ui=true; fi
+            # Run platform-specific Rust jobs on PRs only when platform-sensitive crates,
+            # entrypoints, manifests, or packaging/install scripts change. Pushes to main run all.
             windows_rust=false
-            if $rust_server || changed '^(scripts/release/(.*windows|install-rust\.ps1)|tests/windows)'; then windows_rust=true; fi
+            if changed '^(crates/(patterm-platform|patterm-service|patterm-terminal|patterm-mcp-shim|patterm-host)/|crates/patterm-harness/(Cargo\.toml|src/(auto_summary|claude/projection/task_output\.rs|codex/start\.rs))|crates/patterm-server/(Cargo\.toml|src/(hosts|service|shell_environment|updates|mcp/external/delivery\.rs))|Cargo\.(toml|lock)$|deploy/|\.github/|scripts/ci/|scripts/release/(.*windows|install-rust\.ps1|manifest\.mjs|minisign\.pub)|tests/windows|public/icons/icon\.ico$|package\.json$|pnpm-(lock|workspace)\.yaml$)'; then windows_rust=true; fi
+            windows_ui=false
+            if changed '^(ui/Cargo\.(toml|lock)$|ui/crates/patterm-ui/(Cargo\.toml|src/(lib|desktop|main|voice)\.rs|src/state/settings/notifications)|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then windows_ui=true; fi
             macos_server=false
-            if $rust_server || changed '^(scripts/release/.*macos|public/icons/icon-512\.png$)'; then macos_server=true; fi
-            if $macos_server || $rust_ui; then
+            if changed '^(crates/(patterm-platform|patterm-service|patterm-terminal|patterm-mcp-shim|patterm-host)/|crates/patterm-server/(Cargo\.toml|src/(hosts|service|shell_environment|updates))|Cargo\.(toml|lock)$|deploy/|\.github/|scripts/ci/|scripts/release/(.*macos|manifest\.mjs|minisign\.pub)|public/icons/icon-512\.png$)'; then macos_server=true; fi
+            macos_ui=false
+            if changed '^(ui/Cargo\.(toml|lock)$|ui/crates/patterm-ui/(Cargo\.toml|src/(lib|desktop|main|voice)\.rs|src/state/settings/notifications)|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then macos_ui=true; fi
+            if $macos_server || $macos_ui; then
               # Intel runners are slow and scarce: main, releases and changes to the Mac build only.
               changed '^(\.github/|scripts/release/.*macos)' || macos_rust="[$arm]"
             else
@@ -64,7 +72,9 @@ jobs:
             "rust_server=$rust_server" \
             "rust_ui=$rust_ui" \
             "windows_rust=$windows_rust" \
+            "windows_ui=$windows_ui" \
             "macos_server=$macos_server" \
+            "macos_ui=$macos_ui" \
             "macos_rust=$macos_rust" | tee -a "$GITHUB_OUTPUT"
 
   # The installers, the browser app's files and the licence notices.
@@ -85,7 +95,7 @@ jobs:
       # Fetches every platform's crates to read their licences, and compiles nothing.
       - run: node scripts/third-party-notices.mjs --check
 
-  # Rust server workspace formatting & Clippy (runs in parallel with rust-server-test).
+  # Rust server workspace formatting & Clippy (runs in parallel with rust-server-unit/contract).
   rust-server-lint:
     needs: changes
     if: needs.changes.outputs.rust_server == 'true'
@@ -107,9 +117,12 @@ jobs:
         with:
           cache-hit: ${{ steps.cache.outputs.cache-hit }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
+          save-cargo-home: 'true'
+          cargo-home-hit: ${{ steps.cache.outputs.cargo-home-hit }}
+          cargo-home-key: ${{ steps.cache.outputs.cargo-home-key }}
 
-  # Every Rust server workspace test (runs in parallel with rust-server-lint).
-  rust-server-test:
+  # Workspace crate tests + patterm-server lib/bin/mcp_proxy tests (runs in parallel with rust-server-contract).
+  rust-server-unit:
     needs: changes
     if: needs.changes.outputs.rust_server == 'true'
     runs-on: ubuntu-24.04
@@ -124,10 +137,39 @@ jobs:
       - id: cache
         uses: ./.github/actions/rust-deps-restore
         with:
-          name: server-test
+          name: server-unit
           rust-version: ${{ env.RUST_VERSION }}
-      - name: Test
-        run: cargo test --locked --lib --tests --bins --no-fail-fast
+      - name: Test workspace crates and server unit/MCP suites
+        run: |
+          # Single workspace invocation keeps one feature resolution (avoiding compiling
+          # patterm-protocol/schemars variants twice) while leaving `contract` to its own job.
+          mapfile -t tests < <(cargo metadata --frozen --format-version 1 --no-deps | jq -r '.packages[].targets[] | select(.kind == ["test"] and .name != "contract") | "--test", .name')
+          cargo test --locked --workspace --lib --bins "${tests[@]}" --no-fail-fast
+      - uses: ./.github/actions/rust-deps-save
+        with:
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # patterm-server HTTP/MCP contract suite (runs in parallel with rust-server-unit).
+  rust-server-contract:
+    needs: changes
+    if: needs.changes.outputs.rust_server == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure git for tests that commit
+        run: |
+          git config --global user.name 'Patterm CI'
+          git config --global user.email 'ci@invalid'
+          git config --global init.defaultBranch main
+      - id: cache
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: server-contract
+          rust-version: ${{ env.RUST_VERSION }}
+      - name: Test server contract suite
+        run: cargo test --locked -p patterm-server --test contract --no-fail-fast
       - uses: ./.github/actions/rust-deps-save
         with:
           cache-hit: ${{ steps.cache.outputs.cache-hit }}
@@ -160,6 +202,9 @@ jobs:
           directory: ui
           cache-hit: ${{ steps.cache.outputs.cache-hit }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
+          save-cargo-home: 'true'
+          cargo-home-hit: ${{ steps.cache.outputs.cargo-home-hit }}
+          cargo-home-key: ${{ steps.cache.outputs.cargo-home-key }}
 
   # Only releases build the APK, so catch code that can't compile for it here.
   rust-ui-android:
@@ -251,10 +296,12 @@ jobs:
     # The Rust server and its service on Windows, its release installed and updated,
     # and the native Rune desktop app.
     needs: changes
-    if: needs.changes.outputs.windows_rust == 'true' || needs.changes.outputs.rust_ui == 'true'
+    if: needs.changes.outputs.windows_rust == 'true' || needs.changes.outputs.windows_ui == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
+      - name: Exclude build directories from Windows Defender
+        run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo", "$env:LOCALAPPDATA\pnpm"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: server-cache
         if: needs.changes.outputs.windows_rust == 'true'
@@ -263,19 +310,31 @@ jobs:
           name: windows-server
           rust-version: ${{ env.RUST_VERSION }}
           components: clippy
+          cargo-home-scope: all
       - id: ui-cache
-        if: needs.changes.outputs.rust_ui == 'true'
+        if: needs.changes.outputs.windows_ui == 'true'
         uses: ./.github/actions/rust-deps-restore
         with:
           name: windows-ui
           directory: ui
           rust-version: ${{ env.RUST_VERSION }}
-      - if: needs.changes.outputs.windows_rust == 'true'
-        run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-sandbox -p patterm-server -- -D warnings
+          cargo-home-scope: all
+          restore-cargo-home: ${{ needs.changes.outputs.windows_rust != 'true' }}
+      # Linux rust-server-lint runs full workspace Clippy; PRs lint the fast Windows platform
+      # crates (cargo build still compiles patterm-server/host), and pushes to main lint all
+      # Windows-cfg server crates too.
+      - name: Lint Windows crates
+        if: needs.changes.outputs.windows_rust == 'true'
+        run: |
+          if ($env:GITHUB_REF -eq 'refs/heads/main') {
+            cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-sandbox -p patterm-server -- -D warnings
+          } else {
+            cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-mcp-shim -- -D warnings
+          }
       - if: needs.changes.outputs.windows_rust == 'true'
         run: cargo test --locked --lib --tests -p patterm-platform -p patterm-service
       - if: needs.changes.outputs.windows_rust == 'true'
-        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service -p patterm-sandbox
       - name: Run the service
         if: needs.changes.outputs.windows_rust == 'true'
         run: |
@@ -322,10 +381,10 @@ jobs:
           }
       # Nothing else compiles it for Windows before a release.
       - name: Build the native Rune desktop app
-        if: ${{ !cancelled() && needs.changes.outputs.rust_ui == 'true' }}
+        if: ${{ !cancelled() && needs.changes.outputs.windows_ui == 'true' }}
         run: cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
       - name: Show a notification
-        if: needs.changes.outputs.rust_ui == 'true'
+        if: needs.changes.outputs.windows_ui == 'true'
         run: ui\target\debug\patterm-ui.exe --check-notifications
       # Packaging gives the app its icon with resedit.
       - if: needs.changes.outputs.windows_rust == 'true'
@@ -343,7 +402,7 @@ jobs:
           New-Item -ItemType Directory -Force dist\renderer | Out-Null
           foreach ($file in 'index.html', 'app_bg.wasm') { Set-Content "dist\renderer\$file" 'ok' }
       - name: Stand in for the desktop app when UI is unchanged
-        if: needs.changes.outputs.windows_rust == 'true' && needs.changes.outputs.rust_ui != 'true'
+        if: needs.changes.outputs.windows_rust == 'true' && needs.changes.outputs.windows_ui != 'true'
         run: |
           New-Item -ItemType Directory -Force ui\target\debug | Out-Null
           # The install test never opens it.
@@ -358,7 +417,10 @@ jobs:
         with:
           cache-hit: ${{ steps.server-cache.outputs.cache-hit }}
           key: ${{ steps.server-cache.outputs.cache-primary-key }}
-      - if: needs.changes.outputs.rust_ui == 'true'
+          save-cargo-home: 'true'
+          cargo-home-hit: ${{ steps.server-cache.outputs.cargo-home-hit }}
+          cargo-home-key: ${{ steps.server-cache.outputs.cargo-home-key }}
+      - if: needs.changes.outputs.windows_ui == 'true'
         uses: ./.github/actions/rust-deps-save
         with:
           directory: ui
@@ -390,19 +452,27 @@ jobs:
           name: macos-server
           rust-version: ${{ env.RUST_VERSION }}
           components: ${{ matrix.arch == 'arm64' && 'clippy' || '' }}
+          cargo-home-scope: all
       - id: ui-cache
-        if: needs.changes.outputs.rust_ui == 'true'
+        if: needs.changes.outputs.macos_ui == 'true'
         uses: ./.github/actions/rust-deps-restore
         with:
           name: macos-ui
           directory: ui
           rust-version: ${{ env.RUST_VERSION }}
+          cargo-home-scope: all
+          restore-cargo-home: ${{ needs.changes.outputs.macos_server != 'true' }}
       # Linux rust-server-lint/test covers the full cross-platform workspace.
-      # Here arm64 lints macOS-specific crates (x64 shares the same cfg(macos)
-      # code) and both architectures test macOS crates plus live launchd install/update.
+      # Here arm64 lints macOS platform crates on PRs and all macOS-cfg server crates on main
+      # (x64 shares the same cfg(macos) code).
       - name: Lint macOS crates
         if: needs.changes.outputs.macos_server == 'true' && matrix.arch == 'arm64'
-        run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-sandbox -p patterm-server -p patterm-terminal -- -D warnings
+        run: |
+          if [[ "$GITHUB_REF" == 'refs/heads/main' ]]; then
+            cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-sandbox -p patterm-server -p patterm-terminal -- -D warnings
+          else
+            cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-mcp-shim -- -D warnings
+          fi
       - name: Test macOS crates
         if: needs.changes.outputs.macos_server == 'true'
         run: cargo test --locked --lib --tests --no-fail-fast -p patterm-platform -p patterm-service -p patterm-terminal -p patterm-mcp-shim
@@ -414,12 +484,12 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' }}
         run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service -p patterm-sandbox
       - name: Build the native Rune desktop app
-        if: ${{ !cancelled() && needs.changes.outputs.rust_ui == 'true' }}
+        if: ${{ !cancelled() && needs.changes.outputs.macos_ui == 'true' }}
         run: |
           cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
           ui/target/debug/patterm-ui --version # Loads, and opens no window.
       - name: Stand in for the desktop app when UI is unchanged
-        if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' && needs.changes.outputs.rust_ui != 'true' }}
+        if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' && needs.changes.outputs.macos_ui != 'true' }}
         run: |
           mkdir -p ui/target/debug
           # The install/update test never launches the GUI; a native binary satisfies lipo and codesign.
@@ -439,7 +509,10 @@ jobs:
         with:
           cache-hit: ${{ steps.server-cache.outputs.cache-hit }}
           key: ${{ steps.server-cache.outputs.cache-primary-key }}
-      - if: needs.changes.outputs.rust_ui == 'true'
+          save-cargo-home: ${{ matrix.arch == 'arm64' }}
+          cargo-home-hit: ${{ steps.server-cache.outputs.cargo-home-hit }}
+          cargo-home-key: ${{ steps.server-cache.outputs.cargo-home-key }}
+      - if: needs.changes.outputs.macos_ui == 'true'
         uses: ./.github/actions/rust-deps-save
         with:
           directory: ui
