@@ -155,7 +155,9 @@ class MainActivity : RuneActivity() {
         System.loadLibrary("patterm_ui")
         configure(origin, launch)
         updateMotionPreference()
-        setHasCamera(packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
+        // A phone can have a camera and no app that takes a photo for others.
+        setHasCamera(packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) &&
+            Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(packageManager) != null)
         super.onCreate(savedInstanceState)
         forwardFlickEndpoint()
         if (Build.VERSION.SDK_INT >= 30) followKeyboard()

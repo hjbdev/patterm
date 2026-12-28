@@ -5054,7 +5054,7 @@ pub fn attachment_picker_error(message: &str) -> &'static str {
     } else if error.contains("no xdg desktop portal") || error.contains("portal filechooser") {
         picker_unavailable_error()
     } else if error.contains("image_capture") {
-        "Couldn't open the camera. Check that a camera app is installed."
+        "Couldn't open a camera app."
     } else if error.contains("timed out") {
         "The file picker timed out. Try again."
     } else if error.contains("disconnected") || error.contains("worker stopped") {

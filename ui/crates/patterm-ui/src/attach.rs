@@ -10,14 +10,15 @@ pub enum AttachSource {
     Files,
 }
 
-/// Windows and macOS dialogs match extensions only; the others take whole media families.
-const PHOTO_TYPES: &[&str] = if cfg!(any(target_os = "windows", target_os = "macos")) {
+/// Phones and browsers take whole media families. Desktop dialogs get extensions: Windows and
+/// macOS match nothing else, and KDE before Frameworks 6.20 hides every file under `image/*`.
+const PHOTO_TYPES: &[&str] = if cfg!(any(target_os = "android", target_arch = "wasm32")) {
+    &["image/*", "video/*"]
+} else {
     &[
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "mp4",
         "m4v", "mov", "webm",
     ]
-} else {
-    &["image/*", "video/*"]
 };
 
 /// `MainActivity.kt` opens the camera when Rune's picker asks for this type.
