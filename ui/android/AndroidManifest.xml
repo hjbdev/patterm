@@ -23,5 +23,8 @@
         <provider android:name="dev.rune.RuneClipboardProvider"
             android:authorities="dev.patterm.client.rune.clipboard"
             android:exported="false" android:grantUriPermissions="true" />
+        <provider android:name=".CameraPhotoProvider"
+            android:authorities="dev.patterm.client.camera"
+            android:exported="false" android:grantUriPermissions="true" />
     </application>
 </manifest>

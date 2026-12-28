@@ -3,9 +3,12 @@ package dev.patterm.client
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.ext.SdkExtensions
+import android.provider.MediaStore
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
@@ -152,6 +155,7 @@ class MainActivity : RuneActivity() {
         System.loadLibrary("patterm_ui")
         configure(origin, launch)
         updateMotionPreference()
+        setHasCamera(packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
         super.onCreate(savedInstanceState)
         forwardFlickEndpoint()
         if (Build.VERSION.SDK_INT >= 30) followKeyboard()
@@ -227,6 +231,38 @@ class MainActivity : RuneActivity() {
                 if (running.remove(animation) && running.isEmpty()) parent.requestApplyInsets()
             }
         })
+    }
+
+    private external fun setHasCamera(present: Boolean)
+
+    // Rune asks for every attachment through the document picker. The + menu's Camera and Photos
+    // name themselves by type (`attach.rs`), and open the system's own screens instead.
+    override fun launchDocumentPicker(requestId: Long, intent: Intent) {
+        CameraPhotoProvider.take(this)
+        val types = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES).orEmpty()
+        super.launchDocumentPicker(requestId, when {
+            intent.type == "image/vnd.patterm.camera" -> CameraPhotoProvider.capture(this)
+            types.contentEquals(arrayOf("image/*", "video/*")) -> photoPicker() ?: intent
+            else -> intent
+        })
+    }
+
+    // Older phones without the photo picker browse their documents, limited to photos and videos.
+    private fun photoPicker(): Intent? {
+        val sdk = Build.VERSION.SDK_INT
+        if (sdk < 33 && (sdk < 30 || SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) < 2)) {
+            return null
+        }
+        return Intent(MediaStore.ACTION_PICK_IMAGES)
+            .putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
+    }
+
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Android 11; RuneActivity avoids AndroidX.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        // The camera answers with no address: the photo is where it was told to put it.
+        val photo = CameraPhotoProvider.take(this)
+        super.onActivityResult(requestCode, resultCode, photo?.let { Intent().setData(it) } ?: data)
     }
 
     private external fun setReducedMotion(reduce: Boolean)

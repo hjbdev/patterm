@@ -6,6 +6,7 @@ mod android;
 mod desktop;
 
 pub mod activity;
+pub mod attach;
 #[cfg(target_arch = "wasm32")]
 mod bot_faces;
 pub mod comet;

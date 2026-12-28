@@ -15,7 +15,7 @@ use patterm_protocol::conversation::{
 };
 use patterm_protocol::notifications::CloseRequestDecision;
 use patterm_protocol::sandboxes::{SandboxState, SandboxWorkspace, SessionPlacement};
-use rune::{FileDialogError, FileDialogOptions, FileHandle, Key, KeyEvent, TextEdit, Tx};
+use rune::{FileDialogError, FileHandle, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{ComboboxState, SelectState};
 use serde_json::{Map, Value};
@@ -25,6 +25,7 @@ use super::history_source::{
 };
 use super::types::{ChatRow, ConnState, SessionEntry};
 use super::{AppState, url_encode_component, uuid};
+use crate::attach::AttachSource;
 use crate::net::{NetClient, NetCommand};
 
 #[derive(Default)]
@@ -5052,6 +5053,8 @@ pub fn attachment_picker_error(message: &str) -> &'static str {
         "File picker isn't available in this build. Update Patterm, then try again."
     } else if error.contains("no xdg desktop portal") || error.contains("portal filechooser") {
         picker_unavailable_error()
+    } else if error.contains("image_capture") {
+        "Couldn't open the camera. Check that a camera app is installed."
     } else if error.contains("timed out") {
         "The file picker timed out. Try again."
     } else if error.contains("disconnected") || error.contains("worker stopped") {
@@ -5072,9 +5075,11 @@ pub fn attachment_picker_error(message: &str) -> &'static str {
 
 impl AppState {
     /// Any composer, project, thread, tab or connection change invalidates a pending picker.
-    /// Its result and errors then belong to no current draft and are dropped.
+    /// Its result and errors then belong to no current draft and are dropped. The menu that
+    /// opens one closes too.
     pub(super) fn invalidate_attachment_picker(&mut self) {
         self.attachment_picker_epoch = self.attachment_picker_epoch.wrapping_add(1);
+        self.attach_menu_open = false;
     }
 
     fn upload_owner(&self) -> Option<UploadOwner> {
@@ -5133,19 +5138,14 @@ impl AppState {
             .collect()
     }
 
-    /// Opens the platform file picker (`<input type="file">` on the web).
-    pub fn pick_attachments(&mut self, tx: &mut Tx) {
+    /// Opens the system screen for one of the `+` menu's places.
+    pub fn pick_attachments(&mut self, source: AttachSource, tx: &mut Tx) {
+        self.attach_menu_open = false;
         if !self.composer_takes_attachments() {
             return;
         }
-        let options = FileDialogOptions {
-            title: "Attach files".into(),
-            // Any file: the server checks its content and says why it refuses one.
-            filters: Vec::new(),
-            ..FileDialogOptions::default()
-        };
         let scope = self.attachment_picker_scope();
-        tx.pick_files(options, move |st: &mut AppState, result, _tx| {
+        tx.pick_files(source.dialog(), move |st: &mut AppState, result, _tx| {
             st.finish_attachment_picker(&scope, result);
         });
     }

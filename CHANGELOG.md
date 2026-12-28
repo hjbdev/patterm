@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The two security fixes in 0.9.1.
 
+### Changed
+
+- The paperclip in Rune’s composers is now a +. It opens a menu with Photos and Files, plus Camera in the Android app and phone browsers. The bot composer’s + opens the same menu.
+
 ### Fixed
 
 - The other fixes in 0.9.1.

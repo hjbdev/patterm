@@ -72,6 +72,23 @@ pub fn hero_composer_kit() -> &'static Kit {
     })
 }
 
+/// The composers' `+` menu: roomy touch rows whose corners sit inside the card's.
+pub fn attach_menu_kit() -> &'static Kit {
+    static KITS: [OnceLock<Kit>; 2] = [const { OnceLock::new() }; 2];
+    let srgb = rune::theme::blends_srgb();
+    KITS[srgb as usize].get_or_init(|| {
+        let mut k = patterm_kit().clone();
+        k.ty.ui_compact = ty::question_mobile();
+        k.radius.md = r::HERO;
+        k.metrics.popup_row = Some(PopupRowMetrics {
+            height: 52.0,
+            radius: r::BOT_BUBBLE,
+            ..PopupRowMetrics::kit(&k)
+        });
+        k
+    })
+}
+
 /// Segmented controls: a faint groove holding a filled pill, with each segment as wide as its
 /// label.
 pub fn segmented_kit() -> &'static Kit {

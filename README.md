@@ -91,9 +91,9 @@ also offer a Target field. Choosing another machine uploads the attachments
 there too. Files already uploaded on the first machine stay there until
 the upload store clears them.
 
-Drop a ZIP on the composer or use the paperclip. Rune accepts up to 256 MiB
-per file and 10 MiB per image. The agent gets a path on its own machine for
-ZIPs, videos and files over 10 MiB. Its usual file permissions still apply.
+Drop a ZIP on the composer, or press **+** and choose Files. Rune accepts up to
+256 MiB per file and 10 MiB per image. The agent gets a path on its own machine
+for ZIPs, videos and files over 10 MiB. Its usual file permissions still apply.
 For uploads over 10 MiB to a paired machine, update both servers.
 
 On Linux, `patterm` and the Patterm desktop entry open the native Rune app, and

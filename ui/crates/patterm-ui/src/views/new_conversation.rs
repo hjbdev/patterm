@@ -591,20 +591,20 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .fill(c.composer_bg)
             .border(1.0, c.border_subtle)
             .shadow(1.0, 3.0, Color::BLACK.alpha(0.35))
-            .child(
+            .child(super::composer::attach_menu(
+                s,
                 round_icon_button(
                     "hero-attach",
-                    icon(&icons::PAPERCLIP, 16.0).color(c.text_muted),
+                    icon(&icons::PLUS, 16.0).color(c.text_muted),
                     "Attach files",
                     false,
                     !s.shell.launch_pending,
-                )
-                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                    if !st.shell.launch_pending {
-                        st.pick_attachments(tx);
-                    }
-                }),
-            )
+                ),
+                !s.shell.launch_pending,
+                Placement::TopStart,
+                k,
+                layer,
+            ))
             .child(editor)
             .child(send);
 

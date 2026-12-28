@@ -507,6 +507,7 @@ fn overlay_open(s: &AppState) -> bool {
         || s.shell.sidebar_menu.is_some()
         || s.project_menu_open
         || s.shell.bot_picker_open
+        || (s.attach_menu_open && s.composer_takes_attachments())
         || s.shell.notification_tray_open
         || s.context.mobile_sheet_open
         || s.nav.agent_menu_open

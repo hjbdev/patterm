@@ -85,9 +85,10 @@ export default async function test(app) {
   assert.equal(await sendBlocked(), false, "Send is enabled once there is a draft");
   const staged = await draft();
 
+  await click(button(/^Attach files/));
   const [chooser] = await Promise.all([
     page.waitForEvent("filechooser"),
-    click(button(/^Attach files/)),
+    click(page.getByRole("menuitem", { name: "Files", exact: true })),
   ]);
   await chooser.setFiles(FILE);
 

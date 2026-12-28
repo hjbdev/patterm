@@ -333,6 +333,13 @@ pub static VIDEO: Icon = Icon {
     body: r#"<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><rect x="2" y="6" width="14" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/>"#,
 };
 
+/// Lucide `camera` — the composer menu's Camera.
+pub static CAMERA: Icon = Icon {
+    name: "camera",
+    view: 24.0,
+    body: r#"<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="13" r="3" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
 /// Lucide `image` — image attachment thumbnail placeholder.
 pub static IMAGE: Icon = Icon {
     name: "image",
