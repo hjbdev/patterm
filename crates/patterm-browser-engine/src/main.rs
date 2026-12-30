@@ -698,11 +698,20 @@ fn create_view(view: Arc<ViewConfig>) -> Result<(), String> {
 }
 
 fn main() {
+    // Keep the CEF framework loader alive through `cef::shutdown()`.
     #[cfg(target_os = "macos")]
-    {
-        let _loader =
-            cef::library_loader::LibraryLoader::new(&std::env::current_exe().unwrap(), false);
-    }
+    let _cef_loader = {
+        let exe = std::env::current_exe().unwrap_or_else(|err| {
+            eprintln!("patterm-browser-engine: could not resolve current_exe: {err}");
+            std::process::exit(1);
+        });
+        let loader = cef::library_loader::LibraryLoader::new(&exe, false);
+        if !loader.load() {
+            eprintln!("patterm-browser-engine: failed to load Chromium Embedded Framework");
+            std::process::exit(1);
+        }
+        loader
+    };
 
     let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     let args = cef::args::Args::new();
@@ -729,6 +738,39 @@ fn main() {
     }
 
     let no_sandbox = i32::from(std::env::var("PATTERM_CEF_NO_SANDBOX").as_deref() == Ok("1"));
+    #[cfg(target_os = "macos")]
+    let (framework_dir_path, main_bundle_path, resources_dir_path, locales_dir_path) = {
+        let contents_dir = exe_dir.as_ref().and_then(|d| d.parent());
+        let framework = contents_dir
+            .map(|c| c.join("Frameworks/Chromium Embedded Framework.framework"))
+            .filter(|p| p.is_dir())
+            .map(|p| CefString::from(p.to_string_lossy().as_ref()))
+            .unwrap_or_default();
+        let bundle_root = contents_dir
+            .and_then(|c| c.parent())
+            .filter(|p| p.is_dir())
+            .map(|p| CefString::from(p.to_string_lossy().as_ref()))
+            .unwrap_or_default();
+        (
+            framework,
+            bundle_root,
+            CefString::default(),
+            CefString::default(),
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (framework_dir_path, main_bundle_path, resources_dir_path, locales_dir_path) = (
+        CefString::default(),
+        CefString::default(),
+        exe_dir
+            .as_ref()
+            .map(|d| CefString::from(d.to_string_lossy().as_ref()))
+            .unwrap_or_default(),
+        exe_dir
+            .as_ref()
+            .map(|d| CefString::from(d.join("locales").to_string_lossy().as_ref()))
+            .unwrap_or_default(),
+    );
     let settings = Settings {
         size: std::mem::size_of::<Settings>(),
         no_sandbox,
@@ -736,14 +778,10 @@ fn main() {
         multi_threaded_message_loop: 0,
         external_message_pump: 0,
         root_cache_path: CefString::from(root_cache_dir.to_string_lossy().as_ref()),
-        resources_dir_path: exe_dir
-            .as_ref()
-            .map(|d| CefString::from(d.to_string_lossy().as_ref()))
-            .unwrap_or_default(),
-        locales_dir_path: exe_dir
-            .as_ref()
-            .map(|d| CefString::from(d.join("locales").to_string_lossy().as_ref()))
-            .unwrap_or_default(),
+        framework_dir_path,
+        main_bundle_path,
+        resources_dir_path,
+        locales_dir_path,
         log_severity: LogSeverity::ERROR,
         ..Default::default()
     };

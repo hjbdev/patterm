@@ -785,6 +785,7 @@ impl AppState {
 
     fn mcp_apps_visible_for_web(&self) -> bool {
         self.tab == Tab::Conversation
+            && !self.passive_library()
             && !self.has_blocking_modal()
             && !self.nav.palette.open
             && self.nav.popover.is_none()
@@ -861,7 +862,7 @@ impl AppState {
         keys
     }
 
-    fn mcp_app_sync_web_overlays(&self) {
+    pub(super) fn mcp_app_sync_web_overlays(&self) {
         let visible = self.mcp_apps_visible_for_web();
         let active_keys = self.active_mcp_app_slot_keys();
         let (viewport, slots) = {
@@ -1902,6 +1903,16 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
         assert!(s.mcp_app_is_fullscreen("slot_1"));
         assert!(s.mcp_app_close_fullscreen());
         assert!(!s.mcp_app_is_fullscreen("slot_1"));
+
+        // Mobile home screen hides MCP App overlays even when the conversation
+        // tab and session remain populated after pressing Back.
+        s.startup.phone.set(Some(true));
+        s.mobile_screen = crate::state::types::MobileScreen::Detail;
+        assert!(s.mcp_apps_visible_for_web());
+        s.open_mobile_home();
+        assert!(!s.mcp_apps_visible_for_web());
+        s.mobile_screen = crate::state::types::MobileScreen::Detail;
+        assert!(s.mcp_apps_visible_for_web());
 
         // `ui/message` stages for explicit host confirmation and pins identity.
         s.conn = ConnState::Demo;

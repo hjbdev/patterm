@@ -1138,6 +1138,7 @@ impl AppState {
         if self.passive_library() && self.subscribed_agent_process.is_some() {
             self.release_visible_agent();
         }
+        self.mcp_app_sync_web_overlays();
     }
 
     pub fn open_mobile_home(&mut self) {

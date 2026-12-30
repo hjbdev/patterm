@@ -852,8 +852,8 @@ fn desktop_mcp_app_canvas(
                     Some([_, _, sw, sh]) => map_osr_point(ev.x, ev.y, sw, sh, fw, fh),
                     None => (ev.x.round().max(0.0) as i32, ev.y.round().max(0.0) as i32),
                 };
-                let dx = (-ev.dx).round().clamp(-2000.0, 2000.0) as i32;
-                let dy = (-ev.dy).round().clamp(-2000.0, 2000.0) as i32;
+                let dx = ev.dx.round().clamp(-2000.0, 2000.0) as i32;
+                let dy = ev.dy.round().clamp(-2000.0, 2000.0) as i32;
                 crate::mcp_app_desktop::send_wheel(
                     &wheel_key,
                     x,

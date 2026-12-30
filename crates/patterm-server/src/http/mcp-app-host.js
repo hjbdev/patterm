@@ -468,10 +468,57 @@ async function bootStandalone() {
     document.body.classList.add('embed');
   }
 
-  // Optional native bridge installed by Desktop CEF OSR or Android WebView on
-  // the host document only (never reachable from the opaque-origin guest).
+  // Optional native bridge installed by Desktop CEF OSR (via main-frame
+  // `on_load_start`) or Android WebView (via origin-restricted, main-frame
+  // `WebMessagePort`, never reachable from the opaque-origin guest).
   function nativeBridge() {
     return window.__pattermNativeBridge || null;
+  }
+  let expectedAndroidPortNonce = null;
+  let pendingAndroidHeight = null;
+  if (embed) {
+    window.__pattermExpectAndroidPort = (nonce) => {
+      expectedAndroidPortNonce =
+        typeof nonce === 'string' && nonce.length >= 16 ? nonce : null;
+    };
+    window.addEventListener('message', (ev) => {
+      if (
+        window.__pattermNativeBridge ||
+        ev.source !== null ||
+        !expectedAndroidPortNonce ||
+        ev.data !== expectedAndroidPortNonce ||
+        !ev.ports ||
+        !ev.ports[0]
+      ) {
+        return;
+      }
+      expectedAndroidPortNonce = null;
+      const port = ev.ports[0];
+      port.start();
+      const send = (payload) => port.postMessage(JSON.stringify(payload));
+      window.__pattermNativeBridge = Object.freeze({
+        onSizeChanged(height) {
+          send({ kind: 'size_changed', height: Number(height) || 0 });
+        },
+        onDisplayModeChanged(mode) {
+          send({ kind: 'display_mode', fullscreen: mode === 'fullscreen' });
+        },
+        onMessage(text, token) {
+          send({ kind: 'message', text: String(text || ''), token: Number(token) || 0 });
+        },
+        onOpenLink(url) {
+          send({ kind: 'open_link', url: String(url || '') });
+        },
+        onTeardownComplete() {
+          send({ kind: 'teardown_complete' });
+        },
+      });
+      if (pendingAndroidHeight !== null) {
+        const h = pendingAndroidHeight;
+        pendingAndroidHeight = null;
+        window.__pattermNativeBridge.onSizeChanged(h);
+      }
+    });
   }
   const nativeMessageWaiters = new Map();
   let nextNativeMessageToken = 1;
@@ -577,6 +624,8 @@ async function bootStandalone() {
       const bridge = nativeBridge();
       if (embed && bridge && typeof bridge.onSizeChanged === 'function') {
         bridge.onSizeChanged(height);
+      } else if (embed) {
+        pendingAndroidHeight = height;
       } else if (!fullscreen && !embed) {
         stage.style.height = `${height}px`;
       }

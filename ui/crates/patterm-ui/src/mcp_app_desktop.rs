@@ -285,13 +285,14 @@ mod imp {
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-            let nested = dir.join("browser-engine").join(bin_name);
-            if nested.is_file() {
-                return Some(nested);
+            for candidate in [
+                dir.join(bin_name),
+                dir.join("browser-engine").join(bin_name),
+                dir.join("browser-engine/Contents/MacOS").join(bin_name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
         let data_home = std::env::var_os("XDG_DATA_HOME")
@@ -299,9 +300,13 @@ mod imp {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
         if let Some(root) = data_home {
-            let installed = root.join("patterm-ui/browser-engine").join(bin_name);
-            if installed.is_file() {
-                return Some(installed);
+            for candidate in [
+                root.join("patterm-ui/browser-engine").join(bin_name),
+                root.join("patterm-ui/browser-engine/Contents/MacOS").join(bin_name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
         None

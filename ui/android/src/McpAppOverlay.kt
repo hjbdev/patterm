@@ -12,7 +12,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
+import android.webkit.WebMessage
+import android.webkit.WebMessagePort
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -22,6 +23,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
+import java.security.SecureRandom
 
 /**
  * Inline hardened [WebView] overlay manager for MCP Apps inside [MainActivity].
@@ -89,10 +91,13 @@ internal class McpAppOverlay(
         val sha256: String,
         val allowedUrl: String,
         val webView: WebView,
+        var bridgePort: WebMessagePort? = null,
         var isFullscreen: Boolean = false,
         var destroyed: Boolean = false,
         var finalizeDestroy: Runnable? = null,
     )
+
+    private val secureRandom = SecureRandom()
 
     private val mounted = LinkedHashMap<String, MountedSlot>()
     private var tearingDownCount = 0
@@ -321,45 +326,10 @@ internal class McpAppOverlay(
 
         val slot = MountedSlot(sha256, url, wv)
 
-        wv.addJavascriptInterface(
-            object {
-                @JavascriptInterface
-                fun onSizeChanged(height: Double) {
-                    if (height.isFinite()) {
-                        onSizeChanged(slotKey, height.toFloat())
-                    }
-                }
-
-                @JavascriptInterface
-                fun onDisplayModeChanged(mode: String) {
-                    onDisplayModeChanged(slotKey, mode == "fullscreen")
-                }
-
-                @JavascriptInterface
-                fun onMessage(text: String, token: Int) {
-                    if (text.isNotBlank()) {
-                        onMessage(slotKey, text, token)
-                    }
-                }
-
-                @JavascriptInterface
-                fun onOpenLink(target: String) {
-                    openSafeExternal(target)
-                }
-
-                @JavascriptInterface
-                fun onTeardownComplete() {
-                    mainHandler.post {
-                        slot.finalizeDestroy?.let {
-                            mainHandler.removeCallbacks(it)
-                            it.run()
-                        }
-                    }
-                }
-            },
-            "__pattermNativeBridge",
-        )
-
+        // Never use `addJavascriptInterface` (which injects into all frames,
+        // including the untrusted sandboxed `about:srcdoc` guest). Instead,
+        // attach a main-frame, origin-restricted `WebMessagePort` once the
+        // host `/mcp-apps/{sha256}?embed=1` page finishes loading.
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView,
@@ -373,10 +343,88 @@ internal class McpAppOverlay(
                 }
                 return false
             }
+
+            override fun onPageFinished(view: WebView, finishedUrl: String?) {
+                if (slot.destroyed || finishedUrl == null || !isAllowedAppUrl(finishedUrl)) {
+                    return
+                }
+                attachHostMessageChannel(slotKey, slot, view)
+            }
         }
 
         wv.loadUrl(url)
         return slot
+    }
+
+    private fun attachHostMessageChannel(slotKey: String, slot: MountedSlot, view: WebView) {
+        slot.bridgePort?.let { runCatching { it.close() } }
+        slot.bridgePort = null
+
+        val channel = view.createWebMessageChannel()
+        val hostPort = channel[0]
+        val pagePort = channel[1]
+        slot.bridgePort = hostPort
+        hostPort.setWebMessageCallback(
+            object : WebMessagePort.WebMessageCallback() {
+                override fun onMessage(port: WebMessagePort, message: WebMessage) {
+                    if (slot.destroyed) return
+                    val raw = message.data ?: return
+                    handleBridgeMessage(slotKey, slot, raw)
+                }
+            },
+            mainHandler,
+        )
+
+        val nonceBytes = ByteArray(16)
+        secureRandom.nextBytes(nonceBytes)
+        val nonce = buildString(32) {
+            for (b in nonceBytes) {
+                append(String.format("%02x", b))
+            }
+        }
+
+        // `evaluateJavascript` executes strictly in the main frame, and
+        // `postWebMessage(..., Uri.parse(serverOrigin))` transfers `pagePort`
+        // strictly to the main frame only when its origin matches `serverOrigin`.
+        view.evaluateJavascript(
+            "window.__pattermExpectAndroidPort && window.__pattermExpectAndroidPort('$nonce');",
+            null,
+        )
+        view.postWebMessage(
+            WebMessage(nonce, arrayOf(pagePort)),
+            Uri.parse(serverOrigin),
+        )
+    }
+
+    private fun handleBridgeMessage(slotKey: String, slot: MountedSlot, raw: String) {
+        val payload = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        when (payload.optString("kind")) {
+            "size_changed" -> {
+                val height = payload.optDouble("height", Double.NaN)
+                if (height.isFinite()) {
+                    onSizeChanged(slotKey, height.toFloat())
+                }
+            }
+            "display_mode" -> {
+                onDisplayModeChanged(slotKey, payload.optBoolean("fullscreen", false))
+            }
+            "message" -> {
+                val text = payload.optString("text", "")
+                val token = payload.optInt("token", -1)
+                if (text.isNotBlank() && token >= 0) {
+                    onMessage(slotKey, text, token)
+                }
+            }
+            "open_link" -> {
+                openSafeExternal(payload.optString("url", ""))
+            }
+            "teardown_complete" -> {
+                slot.finalizeDestroy?.let {
+                    mainHandler.removeCallbacks(it)
+                    it.run()
+                }
+            }
+        }
     }
 
     private fun isAllowedAppUrl(raw: String): Boolean {
@@ -409,9 +457,10 @@ internal class McpAppOverlay(
         val finish = Runnable {
             if (slot.finalizeDestroy == null) return@Runnable
             slot.finalizeDestroy = null
+            slot.bridgePort?.let { runCatching { it.close() } }
+            slot.bridgePort = null
             (slot.webView.parent as? ViewGroup)?.removeView(slot.webView)
             slot.webView.stopLoading()
-            slot.webView.removeJavascriptInterface("__pattermNativeBridge")
             slot.webView.destroy()
             tearingDownCount = (tearingDownCount - 1).coerceAtLeast(0)
             refreshLayerVisibility()
