@@ -1322,20 +1322,18 @@ impl Agents {
             crate::sandboxes::store::find_row_by_process(&app.db, process_id).await
         {
             if sandbox.state == "provisioning" {
+                // Readiness can win while Stop waits for the send lock. In that
+                // case stop the live session below and leave its Sprite resumable.
                 let _send_guard = self.hold_send_chain(process_id).await;
-                let _ = crate::sandboxes::store::close_admission_and_archive_prompts(
-                    &app.db,
-                    &sandbox.id,
-                    process_id,
-                    patterm_protocol::sandboxes::SandboxState::Cancelling,
-                    patterm_protocol::sandboxes::SandboxPhase::Cancelling,
-                    "Cancelling provisioning and cleaning up sandbox",
-                    None,
-                    sandbox.sprite_created == 0,
-                )
-                .await;
-                drop(_send_guard);
-                app.sandboxes.trigger_cancel(&sandbox.id);
+                if crate::sandboxes::store::mark_cancelling_cas(&app.db, &sandbox.id).await? {
+                    let _ = crate::sandboxes::store::archive_and_clear_held_prompts(
+                        &app.db,
+                        &sandbox.id,
+                        process_id,
+                    )
+                    .await;
+                    app.sandboxes.trigger_cancel(&sandbox.id);
+                }
             }
             app.sandboxes.close_bridge(&sandbox.id);
         }
