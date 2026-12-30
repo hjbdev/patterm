@@ -23,7 +23,7 @@ const BINARIES = ['patterm-server', 'patterm-host', 'patterm-mcp', 'patterm-serv
 
 const options = parseArgs(process.argv.slice(2));
 const profile = options.profile ?? 'release';
-if (process.platform !== 'darwin' || !['x64', 'arm64'].includes(ARCH)) fail('package the macOS release on an Intel or Apple Silicon Mac');
+if (process.platform !== 'darwin' || ARCH !== 'arm64') fail('package the macOS release on an Apple silicon Mac');
 if (!/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(options.version ?? '')) fail('--version must be a semantic version without a leading v');
 if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(options.repo ?? '')) fail('--repo must be OWNER/NAME');
 if (!options.out) fail('--out is required');
@@ -45,7 +45,7 @@ const desktop = path.join(ROOT, 'ui', 'target', profile, 'patterm-ui');
 for (const file of [...Object.values(programs), desktop]) {
   if (!fs.existsSync(file)) fail(`missing ${path.relative(ROOT, file)}; build the Rust binaries first`);
   // Exits with an error for another architecture.
-  run('lipo', file, '-verify_arch', ARCH === 'arm64' ? 'arm64' : 'x86_64');
+  run('lipo', file, '-verify_arch', ARCH);
 }
 
 const name = `patterm-${options.version}-macos-${ARCH}`;

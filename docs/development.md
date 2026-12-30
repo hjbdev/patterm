@@ -52,8 +52,8 @@ command. Stop the background service before reinstalling.
 
 ## macOS and Windows
 
-Releases carry the Rust server and the Rune app for macOS (Apple silicon and
-Intel) and Windows 10 (1809 or later) and 11 on x64. They are experimental:
+Releases carry the Rust server and the Rune app for macOS (Apple silicon)
+and Windows 10 (1809 or later) and 11 on x64. They are experimental:
 automated checks pass, but hands-on testing with agent CLIs is still needed.
 No administrator access is needed. On macOS:
 
@@ -111,7 +111,7 @@ untouched in `~/Library/Application Support/patterm-desktop` or
 
 ## macOS and Windows: the Rust server
 
-Releases attach `patterm-<version>-macos-arm64.zip`, `-macos-x64.zip` and
+Releases attach `patterm-<version>-macos-arm64.zip` and
 `-windows-x64.zip`, with the installers `install-macos.sh` and `install.ps1`,
 which are `install-rust-macos.sh` and `install-rust.ps1` in `scripts/release`.
 The signed manifest names the zips under `macos-rust-<arch>` and

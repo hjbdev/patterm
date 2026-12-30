@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- Mac releases now require Apple silicon. Existing Intel Mac downloads remain available from earlier releases.
+
 ## [0.10.0-beta.2] - 2026-12-30
 
 ### Added
