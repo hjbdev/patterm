@@ -2980,6 +2980,187 @@ mod verification {
             );
             assert!(find_live(&rt, "sandboxes-dash-list-unavailable").is_some());
         }
+
+        // PR #494 (1): Failed Destroy restored to Ready with error + cleanup_verified=false
+        // counts as needing attention / cleanup unverified, never All clear, and distinguishes
+        // healthy Ready from Ready with error.
+        {
+            let mut state = AppState::demo();
+            state.mobile_screen = MobileScreen::Detail;
+            state.open_tab(Tab::Sandboxes);
+            let mut ws = crate::state::sandboxes::demo_sandbox_workspace();
+            ws.id = "sandbox_destroy_failed".into();
+            ws.state = patterm_protocol::sandboxes::SandboxState::Ready;
+            ws.phase = patterm_protocol::sandboxes::SandboxPhase::Ready;
+            ws.status_message = Some("Destroy failed — retry to verify cleanup".into());
+            ws.error = Some("Sprites API 503 during delete".into());
+            ws.cleanup_verified = false;
+            ws.unsent_prompts.clear();
+            ws.unconfirmed_prompts.clear();
+            assert!(crate::state::sandboxes_dashboard::cleanup_unverified(&ws));
+            assert!(crate::state::sandboxes_dashboard::needs_attention(&ws));
+            assert!(!crate::state::sandboxes_dashboard::is_healthy_ready(&ws));
+            let m = crate::state::sandboxes_dashboard::compute_dashboard_metrics(
+                Some(std::slice::from_ref(&ws)),
+                state.sandboxes.dashboard.settings.as_ref(),
+                crate::state::sandboxes_dashboard::SandboxDashboardRange::Month,
+                None,
+                state.sandboxes.dashboard.now(),
+            );
+            assert_eq!(m.ready_count, 0);
+            assert_eq!(m.ready_error_count, 1);
+            assert_eq!(m.unverified_cleanup_total, 1);
+            assert_eq!(m.attention_count, 1);
+
+            state.sandboxes.dashboard.sandboxes = Some(vec![ws.clone()]);
+            state.set_sandboxes_dashboard_status(
+                crate::state::sandboxes_dashboard::SandboxStatusFilter::Attention,
+            );
+            let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert_eq!(
+                find_live(&rt, "sandboxes-dash-attention-value").and_then(|e| e.text).as_deref(),
+                Some("1"),
+                "failed Destroy restored to Ready must never display All clear"
+            );
+            assert!(
+                find_live(&rt, "dash-sandbox-row-sandbox_destroy_failed").is_some(),
+                "Needs attention filter includes failed Destroy restored to Ready"
+            );
+            assert!(
+                rt.elements().iter().any(|e| e.text.as_deref() == Some("Ready · error")),
+                "failed Destroy Ready badge is distinguished from healthy Ready"
+            );
+            assert!(
+                rt.elements().iter().any(|e| e.text.as_deref() == Some("Cleanup unverified")),
+                "failed Destroy Ready shows Cleanup unverified badge"
+            );
+        }
+
+        // PR #494 (2): Complete list overrides stale settings.active_count (e.g. paired host
+        // after Destroy), and re-entering Tab::Sandboxes refreshes paired hosts.
+        {
+            let mut state = AppState::live();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = crate::state::ConnState::Live;
+            state.sandboxes.dashboard.host.select(Some("mac-studio".into()));
+            let mut stale_settings = crate::state::sandboxes::demo_settings_view(true, true, 5, 5);
+            stale_settings.active_count = 5;
+            let mut active_ws = crate::state::sandboxes::demo_sandbox_workspace();
+            active_ws.id = "mac-studio:sb_1".into();
+            active_ws.host = Some("mac-studio".into());
+            active_ws.state = patterm_protocol::sandboxes::SandboxState::Ready;
+            let mut destroyed_ws = active_ws.clone();
+            destroyed_ws.id = "mac-studio:sb_2".into();
+            destroyed_ws.state = patterm_protocol::sandboxes::SandboxState::Destroyed;
+            destroyed_ws.cleanup_verified = true;
+
+            state.sandboxes.dashboard.settings = Some(stale_settings);
+            state.sandboxes.dashboard.sandboxes = Some(vec![active_ws, destroyed_ws]);
+            state.sandboxes.dashboard.loaded = true;
+            state.tab = Tab::Sandboxes;
+            state.mobile_screen = MobileScreen::Detail;
+
+            let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert_eq!(
+                find_live(&rt, "sandboxes-dash-capacity-value").and_then(|e| e.text).as_deref(),
+                Some("1 / 5"),
+                "complete list active count overrides stale settings.active_count=5"
+            );
+
+            // Leaving and re-entering Sandboxes for a paired host triggers a fresh read.
+            rt.update(|s, _| {
+                s.tab = Tab::Conversation;
+                s.open_tab(Tab::Sandboxes);
+            });
+            assert!(
+                rt.state.sandboxes.dashboard.loading_list
+                    && rt.state.sandboxes.dashboard.loading_settings,
+                "re-entering Sandboxes refreshes paired host"
+            );
+        }
+
+        // PR #494 (3): Relevant sandbox process exit refreshes stale can_resume without
+        // excessive requests on unrelated changes or while away from the dashboard.
+        {
+            let mut state = AppState::live();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = crate::state::ConnState::Live;
+            state.sandboxes.dashboard.loaded = true;
+            state.tab = Tab::Sandboxes;
+
+            // Unrelated change (empty transitions): no refresh.
+            state.sandboxes_on_process_status_changes(&[]);
+            assert!(!state.sandboxes.dashboard.loading());
+
+            // Relevant local sandbox process exit while viewing dashboard triggers one refresh.
+            state.sandboxes_on_process_status_changes(&[("sess_sb_1".into(), "sb_1".into(), None)]);
+            assert!(state.sandboxes.dashboard.loading_list);
+
+            // While away from dashboard, relevant exit marks stale without fetching immediately.
+            state.sandboxes.dashboard.loading_list = false;
+            state.sandboxes.dashboard.loading_settings = false;
+            state.sandboxes.dashboard.loaded = true;
+            state.tab = Tab::Conversation;
+            let mut ws = crate::state::sandboxes::demo_sandbox_workspace();
+            ws.can_resume = false;
+            state.conversation.placement =
+                Some(patterm_protocol::sandboxes::SessionPlacement::Sandbox);
+            state.conversation.sandbox = Some(Box::new(ws.clone()));
+            state.selected_session_id = Some(ws.session_id.clone());
+            state.sandboxes_on_process_status_changes(&[(
+                ws.session_id.clone(),
+                ws.id.clone(),
+                None,
+            )]);
+            assert!(
+                !state.sandboxes.dashboard.loaded,
+                "dashboard marked stale for next entry"
+            );
+            assert!(!state.sandboxes.dashboard.loading(), "no dashboard GET while away");
+            assert!(
+                state.sandboxes.fetching_workspaces.contains(&ws.id),
+                "active sandboxed conversation fetches fresh can_resume once"
+            );
+            // Duplicate signal while in-flight stays deduplicated.
+            state.sandboxes_on_process_status_changes(&[(
+                ws.session_id.clone(),
+                ws.id.clone(),
+                None,
+            )]);
+            assert_eq!(state.sandboxes.fetching_workspaces.len(), 1);
+            // Re-entering Sandboxes triggers a refresh for stale dashboard.
+            state.open_tab(Tab::Sandboxes);
+            assert!(state.sandboxes.dashboard.loading_list);
+        }
+
+        // PR #494 (4): sandbox_open_session lets select_session call bind_project so Project A's
+        // new-conversation draft is saved under Project A and never carried into Project B.
+        {
+            let mut state = AppState::demo();
+            state.select_project("proj_patterm");
+            state.shell.launch_prompt = rune::TextEdit::new("Draft belonging to project A");
+            state.open_tab(Tab::Sandboxes);
+            // sandbox_demo_3 belongs to proj_api (Project B).
+            state.sandbox_open_session("sandbox_demo_3");
+            assert_eq!(state.selected_project_id.as_deref(), Some("proj_api"));
+            assert_eq!(
+                state.shell.launch_prompt.text, "",
+                "project A's draft must not bleed into project B"
+            );
+            state.select_project("proj_patterm");
+            assert_eq!(
+                state.shell.launch_prompt.text, "Draft belonging to project A",
+                "project A's new-conversation draft is preserved by bind_project"
+            );
+        }
     }
 
     #[test]

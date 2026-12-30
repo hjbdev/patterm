@@ -3105,7 +3105,7 @@ impl AppState {
             let git_host = ws.host.clone();
             self.conversation.placement = Some(SessionPlacement::Sandbox);
             self.conversation.sandbox = Some(Box::new(ws.clone()));
-            self.sandboxes.upsert_workspace(ws);
+            self.adopt_sandbox_workspace(ws);
             if fetch_git {
                 self.sandbox_git_fetch(&git_id, git_host.as_deref());
             }

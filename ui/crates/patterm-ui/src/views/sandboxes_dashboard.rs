@@ -20,9 +20,9 @@ use crate::state::hosts::HostList;
 use crate::state::sandboxes::{sandbox_phase_label, sandbox_state_label, source_kind_label};
 use crate::state::sandboxes_dashboard::{
     SandboxDashboardMetrics, SandboxDashboardRange, SandboxDashboardState, SandboxStatusFilter,
-    cleanup_unverified_terminal, compute_dashboard_metrics, dashboard_project_options,
-    filter_dashboard_workspaces, format_duration_secs, launch_chart_ticks, ready_duration_secs,
-    workspace_project_name,
+    cleanup_unverified, compute_dashboard_metrics, dashboard_project_options,
+    filter_dashboard_workspaces, format_duration_secs, has_workspace_error, launch_chart_ticks,
+    ready_duration_secs, workspace_project_name,
 };
 use crate::state::usage::{ago_label, day_label, series_color};
 use crate::state::{AppState, ConnState};
@@ -482,6 +482,9 @@ fn overview_section(
 
     let capacity_footnote = if list_available {
         let mut parts = vec![format!("{} ready", metrics.ready_count)];
+        if metrics.ready_error_count > 0 {
+            parts.push(format!("{} destroy failed", metrics.ready_error_count));
+        }
         if metrics.provisioning_count > 0 {
             parts.push(format!("{} provisioning", metrics.provisioning_count));
         }
@@ -1217,7 +1220,7 @@ fn workspace_row(s: &AppState, ws: &SandboxWorkspace, now: i64, k: &Kit) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(state_badge(ws.state, k))
+        .child(state_badge(ws, k))
         .child(Badge::new(ws.harness.label()).variant(BadgeVariant::Subtle).build(k))
         .child(Badge::new(project_name).variant(BadgeVariant::Subtle).build(k));
 
@@ -1226,7 +1229,7 @@ fn workspace_row(s: &AppState, ws: &SandboxWorkspace, now: i64, k: &Kit) -> El {
     }
     if ws.cleanup_verified {
         title = title.child(Badge::new("Cleanup verified").variant(BadgeVariant::Subtle).build(k));
-    } else if cleanup_unverified_terminal(ws) {
+    } else if cleanup_unverified(ws) {
         title =
             title.child(Badge::new("Cleanup unverified").variant(BadgeVariant::Warning).build(k));
     }
@@ -1373,9 +1376,11 @@ fn workspace_row(s: &AppState, ws: &SandboxWorkspace, now: i64, k: &Kit) -> El {
         .fill(c.tool_cmd_bg)
         .border(
             1.0,
-            if ws.state == SandboxState::Failed {
+            if ws.state == SandboxState::Failed
+                || (ws.state == SandboxState::Ready && has_workspace_error(ws))
+            {
                 c.danger.alpha(0.35)
-            } else if cleanup_unverified_terminal(ws) {
+            } else if cleanup_unverified(ws) {
                 c.warning.alpha(0.35)
             } else {
                 c.border_shell
@@ -1394,8 +1399,11 @@ fn workspace_row(s: &AppState, ws: &SandboxWorkspace, now: i64, k: &Kit) -> El {
     card
 }
 
-fn state_badge(state: SandboxState, k: &Kit) -> El {
-    let variant = match state {
+fn state_badge(ws: &SandboxWorkspace, k: &Kit) -> El {
+    if ws.state == SandboxState::Ready && has_workspace_error(ws) {
+        return Badge::new("Ready · error").variant(BadgeVariant::Warning).build(k);
+    }
+    let variant = match ws.state {
         SandboxState::Ready => BadgeVariant::Success,
         SandboxState::Provisioning | SandboxState::Cancelling | SandboxState::Destroying => {
             BadgeVariant::Warning
@@ -1403,5 +1411,5 @@ fn state_badge(state: SandboxState, k: &Kit) -> El {
         SandboxState::Failed => BadgeVariant::Danger,
         SandboxState::Cancelled | SandboxState::Destroyed => BadgeVariant::Subtle,
     };
-    Badge::new(sandbox_state_label(state)).variant(variant).build(k)
+    Badge::new(sandbox_state_label(ws.state)).variant(variant).build(k)
 }

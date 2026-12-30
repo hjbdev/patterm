@@ -146,6 +146,8 @@ pub struct SandboxesUiState {
 
     /// Known sandbox workspaces keyed by `SandboxWorkspace::id` (host-qualified if paired).
     pub workspaces: HashMap<String, SandboxWorkspace>,
+    /// In-flight `GET /api/sandboxes/{id}` requests (deduplicates process-exit refreshes).
+    pub(crate) fetching_workspaces: HashSet<String>,
     /// In-flight lifecycle action per sandbox ID.
     pub pending_actions: HashMap<String, SandboxActionKind>,
     /// Last lifecycle action error per sandbox ID.
@@ -198,6 +200,7 @@ impl SandboxesUiState {
             eligibility: None,
             eligibility_error: None,
             workspaces: HashMap::new(),
+            fetching_workspaces: HashSet::new(),
             pending_actions: HashMap::new(),
             action_errors: HashMap::new(),
             retrieval_modal: None,
@@ -789,6 +792,7 @@ impl AppState {
         self.sandboxes.remote_epoch = self.sandboxes.remote_epoch.wrapping_add(1);
         self.sandboxes.remote_settings.clear();
         self.sandboxes.clear_eligibility();
+        self.sandboxes.fetching_workspaces.clear();
         self.sandboxes.pending_actions.clear();
         if let Some(modal) = self.sandboxes.destroy_modal.as_mut() {
             modal.busy = false;
@@ -898,16 +902,65 @@ impl AppState {
         }
     }
 
-    /// Fetch the latest `SandboxWorkspace` for one sandbox ID.
-    pub fn sandbox_fetch_one(&self, sandbox_id: &str, host: Option<&str>) {
+    /// Fetch the latest `SandboxWorkspace` for one sandbox ID (deduplicated
+    /// while a fetch for the same ID is already in flight).
+    pub fn sandbox_fetch_one(&mut self, sandbox_id: &str, host: Option<&str>) {
         if self.conn != ConnState::Live {
             return;
         }
-        let Some(net) = &self.net else { return };
+        if !self.sandboxes.fetching_workspaces.insert(sandbox_id.to_owned()) {
+            return;
+        }
+        let Some(net) = &self.net else {
+            self.sandboxes.fetching_workspaces.remove(sandbox_id);
+            return;
+        };
         net.send(NetCommand::HttpGet {
             id: format!("sandbox:get:{sandbox_id}"),
             path: sandbox_action_path(sandbox_id, "", host),
         });
+    }
+
+    /// Refresh stale sandbox `can_resume` state when workbench updates report a
+    /// relevant sandboxed process exiting/stopping (or starting), since stopping
+    /// an agent emits `Workbench`/`Context` changes rather than `Sandboxes`.
+    pub(crate) fn sandboxes_on_process_status_changes(
+        &mut self,
+        changed: &[(String, String, Option<String>)],
+    ) {
+        if self.conn != ConnState::Live || changed.is_empty() {
+            return;
+        }
+        let dash_host = self.sandboxes.dashboard.host.selected().map(str::to_owned);
+        let dash_affected =
+            changed.iter().any(|(_, _, host)| host.as_deref() == dash_host.as_deref());
+        if dash_affected {
+            if self.tab == Tab::Sandboxes {
+                if !self.sandboxes.dashboard.loading() {
+                    self.refresh_sandboxes_dashboard();
+                }
+            } else {
+                self.sandboxes.dashboard.loaded = false;
+            }
+        }
+        if self.tab == Tab::Conversation
+            && let Some(active) = self.active_conversation_sandbox()
+            && let Some(hit) = changed.iter().find(|(sess_id, sb_id, _)| {
+                sb_id == &active.sandbox_id
+                    || self.selected_session_id.as_deref() == Some(sess_id.as_str())
+            })
+        {
+            self.sandbox_fetch_one(&active.sandbox_id, hit.2.as_deref().or(active.host.as_deref()));
+        }
+        if self.tab == Tab::Settings
+            && self.settings.section == super::settings::SettingsSection::Sandboxes
+            && !self.settings.sandboxes.loading
+        {
+            let settings_host = self.settings.host.selected();
+            if changed.iter().any(|(_, _, host)| host.as_deref() == settings_host) {
+                self.settings_sandboxes_read();
+            }
+        }
     }
 
     /// Merge full workspace details + session summary for the active conversation.
@@ -1434,16 +1487,24 @@ impl AppState {
         if self.tab == Tab::Settings {
             self.settings_on_leave();
         }
-        if self.projects.iter().any(|p| p.id == ws.project_id) {
-            self.selected_project_id = Some(ws.project_id.clone());
-        }
         // Ensure the session is selectable even if it wasn't projected yet.
+        // Do NOT set `selected_project_id` before `select_session`: `select_session`
+        // relies on the project mismatch to call `bind_project`, which saves/swaps
+        // per-project new-conversation drafts and resets launch/worktree state.
         if !self.sessions.iter().any(|s| s.id == ws.session_id) {
+            let project_id = self
+                .projects
+                .iter()
+                .find(|p| {
+                    p.id == ws.project_id || p.remotes.iter().any(|r| r.project_id == ws.project_id)
+                })
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| ws.project_id.clone());
             self.sessions.insert(
                 0,
                 SessionEntry {
                     id: ws.session_id.clone(),
-                    project_id: ws.project_id.clone(),
+                    project_id,
                     title: ws.sprite_name.clone(),
                     process_id: ws.process_id.clone(),
                     status: match ws.state {
@@ -1497,7 +1558,9 @@ impl AppState {
             self.conversation.placement = Some(SessionPlacement::Sandbox);
             self.conversation.sandbox = Some(Box::new(ws.clone()));
         }
-        if let Some(list) = self.settings.sandboxes.sandboxes.as_mut() {
+        if ws.host.as_deref() == self.settings.host.selected()
+            && let Some(list) = self.settings.sandboxes.sandboxes.as_mut()
+        {
             if let Some(existing) = list.iter_mut().find(|item| item.id == ws.id) {
                 *existing = ws.clone();
             } else if ws.state != SandboxState::Destroyed
@@ -1507,6 +1570,13 @@ impl AppState {
             }
             if !self.settings.sandboxes.include_destroyed {
                 list.retain(|item| item.state != SandboxState::Destroyed);
+            }
+            let active = list
+                .iter()
+                .filter(|item| super::sandboxes_dashboard::is_active_sandbox(item))
+                .count() as u32;
+            if let Some(view) = self.settings.sandboxes.view.as_mut() {
+                view.active_count = active;
             }
         }
         self.sandboxes_dashboard_mirror_workspace(&ws);
@@ -1597,7 +1667,8 @@ impl AppState {
             return;
         }
 
-        if let Some(_sandbox_id) = rest.strip_prefix("get:") {
+        if let Some(sandbox_id) = rest.strip_prefix("get:") {
+            self.sandboxes.fetching_workspaces.remove(sandbox_id);
             if ok
                 && let Some(ws) =
                     result.and_then(|v| serde_json::from_value::<SandboxWorkspace>(v).ok())
@@ -1613,8 +1684,20 @@ impl AppState {
                 && let Some(ws) =
                     result.and_then(|v| serde_json::from_value::<SandboxWorkspace>(v).ok())
             {
+                let host = ws.host.clone();
                 self.adopt_sandbox_workspace(ws);
+                if let Some(h) = host.as_deref() {
+                    self.sandboxes.remote_settings.remove(h);
+                    self.sandboxes.remote_epoch = self.sandboxes.remote_epoch.wrapping_add(1);
+                }
                 self.request_workbench_sync(false);
+                if self.tab == Tab::Sandboxes
+                    && host.is_some()
+                    && host.as_deref() == self.sandboxes.dashboard.host.selected()
+                    && !self.sandboxes.dashboard.loading()
+                {
+                    self.refresh_sandboxes_dashboard();
+                }
             } else {
                 self.sandboxes.action_errors.insert(
                     sandbox_id.to_owned(),
@@ -1753,7 +1836,14 @@ impl AppState {
                 && let Some(res) =
                     result.and_then(|v| serde_json::from_value::<SandboxDestroyResult>(v).ok())
             {
+                let host = res.sandbox.host.clone();
                 self.adopt_sandbox_workspace(res.sandbox);
+                if let Some(h) = host.as_deref() {
+                    // Paired-host relays do not forward `ChangeTopic::Sandboxes`, so
+                    // drop stale cached remote settings to keep capacity notices accurate.
+                    self.sandboxes.remote_settings.remove(h);
+                    self.sandboxes.remote_epoch = self.sandboxes.remote_epoch.wrapping_add(1);
+                }
                 if self
                     .sandboxes
                     .destroy_modal
@@ -1773,6 +1863,12 @@ impl AppState {
                 self.request_workbench_sync(false);
                 if self.tab == Tab::Settings {
                     self.settings_sandboxes_read();
+                } else if self.tab == Tab::Sandboxes
+                    && host.is_some()
+                    && host.as_deref() == self.sandboxes.dashboard.host.selected()
+                    && !self.sandboxes.dashboard.loading()
+                {
+                    self.refresh_sandboxes_dashboard();
                 }
             } else {
                 let err = error.unwrap_or_else(|| "Could not destroy sandbox.".into());
@@ -1824,6 +1920,10 @@ impl AppState {
 
         self.close_new_agent();
         let ws = launched.sandbox;
+        if let Some(h) = ws.host.as_deref() {
+            self.sandboxes.remote_settings.remove(h);
+            self.sandboxes.remote_epoch = self.sandboxes.remote_epoch.wrapping_add(1);
+        }
         let session_id = launched.session_id.clone();
         let project_id = ws.project_id.clone();
         if !self.sessions.iter().any(|s| s.id == session_id) {

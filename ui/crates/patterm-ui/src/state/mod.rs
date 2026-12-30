@@ -1141,6 +1141,9 @@ impl AppState {
         self.composer.focused = false;
         self.end_bot_voice();
         self.show_mobile_library();
+        if self.tab == Tab::Sandboxes {
+            self.sandboxes.dashboard.loaded = false;
+        }
         #[cfg(target_os = "android")]
         self.save_location();
         self.drawer_open = false;
@@ -1264,6 +1267,7 @@ impl AppState {
             // One terminal surface at a time: the full page replaces the drawer.
             self.shell.terminal_drawer_open = false;
         }
+        let prev_tab = self.tab;
         if (self.tab == Tab::Settings) != (tab == Tab::Settings) {
             // Settings opens on this host; a paired host's MCP servers don't outlive the page.
             self.settings_on_leave();
@@ -1294,7 +1298,7 @@ impl AppState {
             Tab::Settings => self.ensure_settings_loaded(),
             Tab::Routines => self.ensure_routines_loaded(),
             Tab::Usage => self.ensure_usage_loaded(),
-            Tab::Sandboxes => self.ensure_sandboxes_dashboard_loaded(),
+            Tab::Sandboxes => self.enter_sandboxes_dashboard(prev_tab != Tab::Sandboxes),
             Tab::Feed => self.open_feed(),
         }
         if matches!(tab, Tab::Conversation | Tab::NewConversation) {
@@ -1896,6 +1900,7 @@ impl AppState {
                 // Replies still owed by the old connection never reach the usage page.
                 self.usage.host.refence();
                 self.settings_usage_on_disconnect();
+                self.sandboxes.fetching_workspaces.clear();
                 self.sandboxes_dashboard_on_disconnected();
                 // The hosts read died with the socket; the next page entry reads them again.
                 self.hosts_requested = false;
@@ -2583,8 +2588,38 @@ impl AppState {
         {
             self.conversation.missing_peer = None;
         }
+        let mut sandbox_status_changes: Vec<(String, String, Option<String>)> = Vec::new();
+        for next in &sessions {
+            let Some(sb) = next.sandbox.as_ref() else {
+                continue;
+            };
+            let prev_running = self
+                .sessions
+                .iter()
+                .find(|old| old.id == next.id)
+                .map(|old| old.status == "running");
+            let next_running = next.status == "running";
+            let transitioned = match prev_running {
+                Some(was_running) => was_running != next_running,
+                None => {
+                    !next_running
+                        && self.sandboxes.workspaces.get(&sb.sandbox_id).is_some_and(|ws| {
+                            ws.state == patterm_protocol::sandboxes::SandboxState::Ready
+                                && !ws.can_resume
+                        })
+                }
+            };
+            if transitioned {
+                sandbox_status_changes.push((
+                    next.id.clone(),
+                    sb.sandbox_id.clone(),
+                    next.host.clone(),
+                ));
+            }
+        }
         self.projects = projects;
         self.sessions = sessions;
+        self.sandboxes_on_process_status_changes(&sandbox_status_changes);
         self.nav.sidebar.bot_started = bot_started;
         self.reconcile_pending_closes();
         #[cfg(target_os = "android")]

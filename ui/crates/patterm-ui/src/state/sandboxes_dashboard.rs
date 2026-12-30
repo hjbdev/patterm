@@ -189,6 +189,7 @@ pub struct SandboxDayColumn {
 pub struct SandboxDashboardMetrics {
     pub active_count: Option<u32>,
     pub ready_count: u32,
+    pub ready_error_count: u32,
     pub provisioning_count: u32,
     pub max_concurrent: Option<u32>,
     pub total_workspaces: u32,
@@ -219,20 +220,36 @@ pub fn is_active_sandbox(ws: &SandboxWorkspace) -> bool {
     )
 }
 
-/// True when a terminal sandbox lacks verified remote Sprite cleanup.
-pub fn cleanup_unverified_terminal(ws: &SandboxWorkspace) -> bool {
-    !ws.cleanup_verified
-        && matches!(
-            ws.state,
-            SandboxState::Failed | SandboxState::Cancelled | SandboxState::Destroyed
-        )
+/// True when a workspace carries a persisted non-empty error (including a
+/// `Ready` sandbox whose Destroy failed and was restored to `Ready`).
+pub fn has_workspace_error(ws: &SandboxWorkspace) -> bool {
+    ws.error.as_deref().is_some_and(|e| !e.trim().is_empty())
 }
 
-/// True when a workspace needs owner attention (failed, unverified cleanup, or
-/// archived unsent/unconfirmed prompts).
+/// True when a sandbox is healthy and ready (`Ready` with no persisted error).
+pub fn is_healthy_ready(ws: &SandboxWorkspace) -> bool {
+    ws.state == SandboxState::Ready && !has_workspace_error(ws)
+}
+
+/// True when a sandbox lacks verified remote Sprite cleanup: either a terminal
+/// state (`Failed` / `Cancelled` / `Destroyed`) without verified cleanup, or a
+/// `Ready` sandbox restored after a failed Destroy (`error` present and
+/// `cleanup_verified == false`).
+pub fn cleanup_unverified(ws: &SandboxWorkspace) -> bool {
+    !ws.cleanup_verified
+        && (matches!(
+            ws.state,
+            SandboxState::Failed | SandboxState::Cancelled | SandboxState::Destroyed
+        ) || (ws.state == SandboxState::Ready && has_workspace_error(ws)))
+}
+
+/// True when a workspace needs owner attention (failed, persisted error such as
+/// a failed destroy on a `Ready` workspace, unverified cleanup, or archived
+/// unsent/unconfirmed prompts).
 pub fn needs_attention(ws: &SandboxWorkspace) -> bool {
     ws.state == SandboxState::Failed
-        || cleanup_unverified_terminal(ws)
+        || has_workspace_error(ws)
+        || cleanup_unverified(ws)
         || !ws.unsent_prompts.is_empty()
         || !ws.unconfirmed_prompts.is_empty()
 }
@@ -393,13 +410,19 @@ pub fn compute_dashboard_metrics(
     now: i64,
 ) -> SandboxDashboardMetrics {
     let list = workspaces.unwrap_or(&[]);
-    let ready_count = list.iter().filter(|w| w.state == SandboxState::Ready).count() as u32;
+    let ready_count = list.iter().filter(|w| is_healthy_ready(w)).count() as u32;
+    let ready_error_count = list
+        .iter()
+        .filter(|w| w.state == SandboxState::Ready && has_workspace_error(w))
+        .count() as u32;
     let provisioning_count =
         list.iter().filter(|w| w.state == SandboxState::Provisioning).count() as u32;
     let derived_active = list.iter().filter(|w| is_active_sandbox(w)).count() as u32;
+    // The dashboard reads the complete host list (`/api/sandboxes?include_destroyed=true`).
+    // Prefer its derived active count over `settings.active_count` so paired hosts (whose
+    // relay does not forward `ChangeTopic::Sandboxes`) reflect Destroy/Cancel immediately.
     let active_count = match (workspaces.is_some(), settings) {
-        (true, Some(v)) => Some(v.active_count.max(derived_active)),
-        (true, None) => Some(derived_active),
+        (true, _) => Some(derived_active),
         (false, Some(v)) => Some(v.active_count),
         (false, None) => None,
     };
@@ -407,8 +430,7 @@ pub fn compute_dashboard_metrics(
     let total_workspaces = list.len() as u32;
 
     let failed_total = list.iter().filter(|w| w.state == SandboxState::Failed).count() as u32;
-    let unverified_cleanup_total =
-        list.iter().filter(|w| cleanup_unverified_terminal(w)).count() as u32;
+    let unverified_cleanup_total = list.iter().filter(|w| cleanup_unverified(w)).count() as u32;
     let archived_prompts_total = list
         .iter()
         .filter(|w| !w.unsent_prompts.is_empty() || !w.unconfirmed_prompts.is_empty())
@@ -458,8 +480,7 @@ pub fn compute_dashboard_metrics(
     };
     let failed_in_range =
         in_range.iter().filter(|ws| ws.state == SandboxState::Failed).count() as u32;
-    let unverified_in_range =
-        in_range.iter().filter(|ws| cleanup_unverified_terminal(ws)).count() as u32;
+    let unverified_in_range = in_range.iter().filter(|ws| cleanup_unverified(ws)).count() as u32;
 
     let mut per_day: BTreeMap<String, HashMap<&'static str, u32>> =
         day_keys.iter().map(|d| (d.clone(), HashMap::new())).collect();
@@ -499,6 +520,7 @@ pub fn compute_dashboard_metrics(
     SandboxDashboardMetrics {
         active_count,
         ready_count,
+        ready_error_count,
         provisioning_count,
         max_concurrent,
         total_workspaces,
@@ -780,6 +802,27 @@ pub fn demo_dashboard_sandboxes() -> Vec<SandboxWorkspace> {
 }
 
 impl AppState {
+    /// Called when navigating to `Tab::Sandboxes`. Always refreshes on re-entry
+    /// (unless already loading) so paired hosts (whose relay does not forward
+    /// `ChangeTopic::Sandboxes`) and local workspaces whose agent process stopped
+    /// (`Workbench`/`Context` change only) pick up fresh capacity and `can_resume`.
+    pub fn enter_sandboxes_dashboard(&mut self, reentered: bool) {
+        self.ensure_hosts_loaded();
+        if self.conn == ConnState::Demo {
+            self.ensure_sandboxes_dashboard_loaded();
+            return;
+        }
+        if self.conn != ConnState::Live || self.sandboxes.dashboard.loading() {
+            return;
+        }
+        if !self.sandboxes.dashboard.loaded
+            || reentered
+            || self.sandboxes.dashboard.host.selected().is_some()
+        {
+            self.request_sandboxes_dashboard();
+        }
+    }
+
     /// Load settings and full workspace list (including destroyed) for the
     /// dashboard's currently selected host.
     pub fn ensure_sandboxes_dashboard_loaded(&mut self) {
@@ -928,7 +971,8 @@ impl AppState {
     }
 
     /// Mirror a live `SandboxWorkspace` update into the dashboard's list when it
-    /// belongs to the dashboard's selected host.
+    /// belongs to the dashboard's selected host, and keep cached `settings.active_count`
+    /// in sync with the complete list.
     pub(crate) fn sandboxes_dashboard_mirror_workspace(&mut self, ws: &SandboxWorkspace) {
         if ws.host.as_deref() != self.sandboxes.dashboard.host.selected() {
             return;
@@ -940,6 +984,10 @@ impl AppState {
             *existing = ws.clone();
         } else {
             list.insert(0, ws.clone());
+        }
+        let active = list.iter().filter(|item| is_active_sandbox(item)).count() as u32;
+        if let Some(settings) = self.sandboxes.dashboard.settings.as_mut() {
+            settings.active_count = active;
         }
     }
 
