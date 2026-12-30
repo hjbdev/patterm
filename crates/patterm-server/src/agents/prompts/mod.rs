@@ -103,6 +103,15 @@ pub struct Resolved {
     /// relayed from a paired host, whose IDs may name its own threads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_owner: bool,
+    /// Fallback confirmation-required prompt text used if an Auto-mode-authorized
+    /// incoming MCP prompt must be queued (busy/compacting) or if Auto mode
+    /// changes before native handoff. Never persisted to `integrated_held_prompts`.
+    #[serde(skip)]
+    pub held_text: Option<String>,
+    /// Auto mode settings generation pinned when authorizing an incoming MCP
+    /// request; rechecked immediately before native handoff.
+    #[serde(skip)]
+    pub auto_mcp_generation: Option<u64>,
 }
 
 impl Resolved {
@@ -697,6 +706,23 @@ impl Agents {
                     granted = open_mentions(&app.db, process_id, &resolved.text).await;
                 }
                 let mut prompt = resolved.prompt(message_id);
+                if let Some(generation) = resolved.auto_mcp_generation {
+                    let still_on = app
+                        .auto_permissions
+                        .settings(&app.db)
+                        .await
+                        .is_ok_and(|live| {
+                            live.mode == patterm_protocol::auto_permissions::AutoPermissionMode::On
+                        });
+                    if !still_on || app.auto_permissions.broker.settings_generation() != generation
+                    {
+                        if let Some(fallback) = &resolved.held_text {
+                            prompt.text = fallback.clone();
+                        } else {
+                            return Err(Failed::Dropped);
+                        }
+                    }
+                }
                 // A nudge only settles the last turn, and a slash command
                 // would take the lines as its arguments.
                 if !resolved.is_bot_nudge && !is_slash_command(&resolved.text) {

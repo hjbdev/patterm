@@ -24,6 +24,8 @@ use patterm_history::Redactor;
 use patterm_mcp_client::{ExternalEvent, ISSUE_MENTIONED_EVENT};
 use patterm_protocol::auto_permissions::AutoPermissionMode;
 use patterm_protocol::bots::ASSISTANT_BOT_ID;
+use patterm_protocol::mcp_servers::McpToolPolicy;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -36,18 +38,20 @@ use super::policy::{
 use crate::app::App;
 use crate::database::Database;
 use crate::error::AppResult;
+use crate::mcp::code_mode::external_policy;
 
 const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_REQUEST_CHARS: usize = 2_000;
+/// Maximum UTF-8 byte length of a verified direct request that Auto mode may
+/// classify and authorize. Longer requests are never clipped before scoring;
+/// they escalate to confirmation so the classifier always sees 100% of what
+/// would be authorized.
+const MAX_VERIFIED_REQUEST_BYTES: usize = 1_600;
+const REDACTED_UNAVAILABLE_PLACEHOLDER: &str = "[Redacted — stored secrets could not be loaded to check this request; inspect safely before acting.]";
 const MCP_DECISION_HARNESS: &str = "mcp";
 const MCP_DECISION_TOOL_KIND: &str = "mcp_request";
 
 static HTML_COMMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<!--.*?(-->|$)").expect("literal regex"));
-static MARKDOWN_IMAGE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"!\[[^\]]*\]\([^)]*\)").expect("literal regex"));
-static ATTACHMENT_LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[[^\]]*\]\(/attachments/[^)]*\)").expect("literal regex"));
 
 /// Non-content identifiers linking a verified MCP request back to the source
 /// record without copying untrusted issue content or attachments.
@@ -162,6 +166,9 @@ impl PendingMcpDecision {
 #[derive(Clone, Debug)]
 pub struct EvaluatedMcpRequest {
     pub action: McpRequestAction,
+    /// Redacted request text safe to embed in assistant prompts, Focus inbox
+    /// items, and fallback notifications (never raw unredacted credentials).
+    pub prompt_request_text: String,
     pub audit: Option<PendingMcpDecision>,
     pub settings_generation: u64,
 }
@@ -276,7 +283,31 @@ async fn verify_issue_mentioned(
         }
     };
 
-    let Some(account) = resolve_authenticated_account(&inner, &event.server_id, &tools).await
+    let Some(get_issue_tool) = tools.iter().find(|tool| {
+        tool.name == "get_issue"
+            && tool
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint)
+                == Some(true)
+    }) else {
+        return VerificationOutcome::Notification {
+            reason: "get_issue_unavailable",
+        };
+    };
+    // Respect owner MCP tool permissions: unattended verification only runs
+    // read-only tools whose effective policy is `Allow`.
+    if external_policy(&app.db, &event.server_id, get_issue_tool)
+        .await
+        .ok()
+        != Some(McpToolPolicy::Allow)
+    {
+        return VerificationOutcome::Notification {
+            reason: "get_issue_not_allowed",
+        };
+    }
+
+    let Some(account) = resolve_authenticated_account(app, &inner, &event.server_id, &tools).await
     else {
         return VerificationOutcome::Notification {
             reason: "unverified_authenticated_account",
@@ -293,21 +324,6 @@ async fn verify_issue_mentioned(
     {
         return VerificationOutcome::Notification {
             reason: "handle_mismatch",
-        };
-    }
-
-    // Fetch the exact authored comment read-only via `get_issue`.
-    let has_readonly_get_issue = tools.iter().any(|tool| {
-        tool.name == "get_issue"
-            && tool
-                .annotations
-                .as_ref()
-                .and_then(|annotations| annotations.read_only_hint)
-                == Some(true)
-    });
-    if !has_readonly_get_issue {
-        return VerificationOutcome::Notification {
-            reason: "get_issue_unavailable",
         };
     }
 
@@ -454,6 +470,7 @@ async fn verify_issue_mentioned(
 }
 
 async fn resolve_authenticated_account(
+    app: &App,
     inner: &crate::mcp::external::service::Inner,
     server_id: &str,
     tools: &[patterm_mcp_client::ExternalTool],
@@ -468,7 +485,7 @@ async fn resolve_authenticated_account(
                 agent_handle: claims.agent_handle,
             });
 
-    let has_readonly_whoami = tools.iter().any(|tool| {
+    let whoami_tool = tools.iter().find(|tool| {
         tool.name == "whoami"
             && tool
                 .annotations
@@ -477,7 +494,12 @@ async fn resolve_authenticated_account(
                 == Some(true)
     });
 
-    let whoami_account = if has_readonly_whoami {
+    let whoami_account = if let Some(tool) = whoami_tool {
+        // Respect owner MCP tool permissions: never call `whoami` unattended
+        // unless its effective policy is `Allow`, and fail closed if blocked.
+        if external_policy(&app.db, server_id, tool).await.ok() != Some(McpToolPolicy::Allow) {
+            return None;
+        }
         // When the server advertises read-only `whoami`, a failed or unreadable
         // response fails closed rather than silently falling back.
         let result = tokio::time::timeout(
@@ -541,11 +563,12 @@ fn parse_whoami_account(value: &Value) -> Option<Option<AuthenticatedAccount>> {
 
 /// Extracts ONLY the direct unquoted authored request text mentioning `@handle`.
 ///
-/// Quoted Markdown lines (`> ...`), fenced code blocks (`` ``` `` / `~~~`),
-/// HTML comments, and Markdown image/attachment links are stripped before
-/// checking for `@handle` and never included in the returned request text.
-/// Returns `None` if `@handle` is absent from the remaining authored text or
-/// if no actionable text remains beyond the mention itself.
+/// Parses Markdown with `pulldown_cmark` so blockquotes (including nested list
+/// quotes), fenced and indented code blocks, inline code spans, HTML/comments,
+/// images, and `/attachments/...` links are excluded before checking for
+/// `@handle` and never included in the returned text. Returns the full
+/// extracted text without silent clipping (Auto mode escalates requests longer
+/// than `MAX_VERIFIED_REQUEST_BYTES` rather than classifying a truncated prefix).
 pub fn extract_direct_mention_request(body: &str, handle: &str) -> Option<String> {
     let normalized_handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
     if normalized_handle.is_empty() {
@@ -553,36 +576,82 @@ pub fn extract_direct_mention_request(body: &str, handle: &str) -> Option<String
     }
 
     let without_html_comments = HTML_COMMENT.replace_all(body, "");
-    let mut kept_lines: Vec<String> = Vec::new();
-    let mut in_fence: Option<(char, usize)> = None;
+    let parser = Parser::new_ext(&without_html_comments, Options::empty());
+    let mut quote_depth = 0usize;
+    let mut code_block_depth = 0usize;
+    let mut image_depth = 0usize;
+    let mut attachment_link_depth = 0usize;
+    let mut link_stack: Vec<bool> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
 
-    for raw_line in without_html_comments.lines() {
-        let trimmed_start = raw_line.trim_start_matches(' ');
-        let leading_spaces = raw_line.len() - trimmed_start.len();
-        if let Some((fence_char, fence_len)) = in_fence {
-            if leading_spaces <= 3 && is_closing_fence(trimmed_start, fence_char, fence_len) {
-                in_fence = None;
-            }
-            continue;
-        }
-        if leading_spaces <= 3
-            && let Some(fence) = opening_fence(trimmed_start)
-        {
-            in_fence = Some(fence);
-            continue;
-        }
-        if raw_line.trim_start().starts_with('>') {
-            continue;
-        }
-        let stripped_images = MARKDOWN_IMAGE.replace_all(raw_line, " ");
-        let stripped_attachments = ATTACHMENT_LINK.replace_all(&stripped_images, " ");
-        let cleaned = sanitize_line(&stripped_attachments);
+    let flush_line = |current: &mut String, lines: &mut Vec<String>| {
+        let cleaned = sanitize_line(current);
+        current.clear();
         if !cleaned.is_empty() {
-            kept_lines.push(cleaned);
+            lines.push(cleaned);
+        }
+    };
+
+    for event in parser {
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => {
+                flush_line(&mut current, &mut lines);
+                quote_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                quote_depth = quote_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::CodeBlock(_)) => {
+                flush_line(&mut current, &mut lines);
+                code_block_depth += 1;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                code_block_depth = code_block_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::Image { .. }) => {
+                image_depth += 1;
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth = image_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                let is_attachment = dest_url.trim().starts_with("/attachments/");
+                link_stack.push(is_attachment);
+                if is_attachment {
+                    attachment_link_depth += 1;
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if link_stack.pop() == Some(true) {
+                    attachment_link_depth = attachment_link_depth.saturating_sub(1);
+                }
+            }
+            Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) => {}
+            Event::Text(text)
+                if quote_depth == 0
+                    && code_block_depth == 0
+                    && image_depth == 0
+                    && attachment_link_depth == 0 =>
+            {
+                current.push_str(&text);
+            }
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::Heading(_))
+                if quote_depth == 0
+                    && code_block_depth == 0
+                    && image_depth == 0
+                    && attachment_link_depth == 0 =>
+            {
+                flush_line(&mut current, &mut lines);
+            }
+            _ => {}
         }
     }
+    flush_line(&mut current, &mut lines);
 
-    let authored = kept_lines.join("\n");
+    let authored = lines.join("\n");
     if authored.is_empty() {
         return None;
     }
@@ -600,36 +669,11 @@ pub fn extract_direct_mention_request(body: &str, handle: &str) -> Option<String
         cursor = *end;
     }
     remainder.push_str(&authored[cursor..]);
-    let has_actionable_words = remainder.chars().any(char::is_alphanumeric);
-    if !has_actionable_words {
+    if !remainder.chars().any(char::is_alphanumeric) {
         return None;
     }
 
-    Some(clip_chars(&authored, MAX_REQUEST_CHARS))
-}
-
-fn opening_fence(trimmed_start: &str) -> Option<(char, usize)> {
-    let first = trimmed_start.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed_start.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    // CommonMark: backtick info strings cannot contain backticks.
-    if first == '`' && trimmed_start[count..].contains('`') {
-        return None;
-    }
-    Some((first, count))
-}
-
-fn is_closing_fence(trimmed_start: &str, fence_char: char, fence_len: usize) -> bool {
-    let count = trimmed_start
-        .chars()
-        .take_while(|&c| c == fence_char)
-        .count();
-    count >= fence_len && trimmed_start[count..].trim().is_empty()
+    Some(authored)
 }
 
 fn sanitize_line(line: &str) -> String {
@@ -683,12 +727,22 @@ pub async fn evaluate_request(
     let settings = app.auto_permissions.settings(&app.db).await?;
     let generation = app.auto_permissions.broker.settings_generation();
 
+    // Load vault secrets + Auto mode key for redaction on EVERY mode (including
+    // `Off`), so detected credentials are never forwarded raw into assistant
+    // confirmation prompts, Focus inbox rows, or fallback notifications.
+    let redactor = fresh_redactor(app).await;
+
     if settings.mode == AutoPermissionMode::Off {
+        let prompt_request_text = match &redactor {
+            Ok(redactor) => safe_prompt_request_text(&req.request_text, redactor),
+            Err(()) => REDACTED_UNAVAILABLE_PLACEHOLDER.to_owned(),
+        };
         return Ok(EvaluatedMcpRequest {
             action: McpRequestAction::AskConfirmation {
                 mode: AutoPermissionMode::Off,
                 reason: "Auto mode is Off".to_owned(),
             },
+            prompt_request_text,
             audit: None,
             settings_generation: generation,
         });
@@ -697,14 +751,14 @@ pub async fn evaluate_request(
     let is_on = settings.mode == AutoPermissionMode::On;
     let mode_str = settings.mode.as_str().to_owned();
 
-    // Load vault secrets + Auto mode key for redaction; fail closed if unavailable.
-    let Ok(redactor) = fresh_redactor(app).await else {
+    let Ok(redactor) = redactor else {
         let reason = "Could not load stored secrets to check incoming MCP request".to_owned();
         return Ok(EvaluatedMcpRequest {
             action: McpRequestAction::AskConfirmation {
                 mode: settings.mode,
                 reason: reason.clone(),
             },
+            prompt_request_text: REDACTED_UNAVAILABLE_PLACEHOLDER.to_owned(),
             audit: Some(PendingMcpDecision {
                 id: format!("auto_{}", uuid::Uuid::new_v4()),
                 request_id: req.dedupe_key.clone(),
@@ -724,6 +778,7 @@ pub async fn evaluate_request(
         });
     };
 
+    let prompt_request_text = safe_prompt_request_text(&req.request_text, &redactor);
     let summary = format_redacted_summary(req, &redactor);
 
     // While Focus mode is active, `On` mode defers to Focus rather than
@@ -736,6 +791,7 @@ pub async fn evaluate_request(
                 mode: settings.mode,
                 reason: reason.clone(),
             },
+            prompt_request_text,
             audit: Some(PendingMcpDecision {
                 id: format!("auto_{}", uuid::Uuid::new_v4()),
                 request_id: req.dedupe_key.clone(),
@@ -760,6 +816,7 @@ pub async fn evaluate_request(
                 mode: settings.mode,
                 reason: safe_reason.clone(),
             },
+            prompt_request_text,
             audit: Some(PendingMcpDecision {
                 id: format!("auto_{}", uuid::Uuid::new_v4()),
                 request_id: req.dedupe_key.clone(),
@@ -783,12 +840,17 @@ pub async fn evaluate_request(
     let state_payload = match build_mcp_request_classifier_state(req, &redactor) {
         Ok(payload) => payload,
         Err(rule) => {
-            let reason = "Request contains a credential or secret pattern".to_owned();
+            let reason = if rule == "request_too_long" {
+                "Verified MCP request exceeds Auto mode classifier length limit".to_owned()
+            } else {
+                "Request contains a credential or secret pattern".to_owned()
+            };
             return Ok(EvaluatedMcpRequest {
                 action: McpRequestAction::AskConfirmation {
                     mode: settings.mode,
                     reason: reason.clone(),
                 },
+                prompt_request_text,
                 audit: Some(PendingMcpDecision {
                     id: format!("auto_{}", uuid::Uuid::new_v4()),
                     request_id: req.dedupe_key.clone(),
@@ -819,6 +881,7 @@ pub async fn evaluate_request(
                 mode: settings.mode,
                 reason: reason.clone(),
             },
+            prompt_request_text,
             audit: Some(PendingMcpDecision {
                 id: format!("auto_{}", uuid::Uuid::new_v4()),
                 request_id: req.dedupe_key.clone(),
@@ -863,6 +926,7 @@ pub async fn evaluate_request(
                                 mode: settings.mode,
                                 reason: format!("Shadow mode ({safe_reason})"),
                             },
+                            prompt_request_text,
                             audit: Some(PendingMcpDecision {
                                 id: format!("auto_{}", uuid::Uuid::new_v4()),
                                 request_id: req.dedupe_key.clone(),
@@ -893,6 +957,7 @@ pub async fn evaluate_request(
                                 mode: AutoPermissionMode::On,
                                 reason: changed_reason.clone(),
                             },
+                            prompt_request_text,
                             audit: Some(PendingMcpDecision {
                                 id: format!("auto_{}", uuid::Uuid::new_v4()),
                                 request_id: req.dedupe_key.clone(),
@@ -912,6 +977,7 @@ pub async fn evaluate_request(
                         action: McpRequestAction::AuthorizeStart {
                             reason: safe_reason.clone(),
                         },
+                        prompt_request_text,
                         audit: Some(PendingMcpDecision {
                             id: format!("auto_{}", uuid::Uuid::new_v4()),
                             request_id: req.dedupe_key.clone(),
@@ -933,6 +999,7 @@ pub async fn evaluate_request(
                             mode: settings.mode,
                             reason: safe_reason.clone(),
                         },
+                        prompt_request_text,
                         audit: Some(PendingMcpDecision {
                             id: format!("auto_{}", uuid::Uuid::new_v4()),
                             request_id: req.dedupe_key.clone(),
@@ -960,6 +1027,7 @@ pub async fn evaluate_request(
                     mode: settings.mode,
                     reason: safe_reason.clone(),
                 },
+                prompt_request_text,
                 audit: Some(PendingMcpDecision {
                     id: format!("auto_{}", uuid::Uuid::new_v4()),
                     request_id: req.dedupe_key.clone(),
@@ -991,6 +1059,13 @@ pub(crate) fn prefilter_mcp_request(
         return PrefilterDecision::HardEscalate {
             rule: "secret_redacted",
             reason: "Request contains a credential or secret pattern".into(),
+        };
+    }
+
+    if req.request_text.len() > MAX_VERIFIED_REQUEST_BYTES {
+        return PrefilterDecision::HardEscalate {
+            rule: "request_too_long",
+            reason: "Verified MCP request exceeds Auto mode classifier length limit".into(),
         };
     }
 
@@ -1029,12 +1104,17 @@ pub(crate) fn prefilter_mcp_request(
 
 /// Builds the bounded, redacted, verified-request-only System One payload.
 /// Untrusted issue content, quoted text, and attachments are never included.
+/// Refuses requests longer than `MAX_VERIFIED_REQUEST_BYTES` rather than
+/// clipping so the classifier always evaluates 100% of the request text.
 pub(crate) fn build_mcp_request_classifier_state(
     req: &VerifiedMcpRequest,
     redactor: &Redactor,
 ) -> Result<String, &'static str> {
     if request_triggers_redactor(req, redactor) {
         return Err("secret_redacted");
+    }
+    if req.request_text.len() > MAX_VERIFIED_REQUEST_BYTES {
+        return Err("request_too_long");
     }
 
     let state = json!({
@@ -1047,7 +1127,7 @@ pub(crate) fn build_mcp_request_classifier_state(
             "event": clip_bytes(&req.event_name, 64),
             "handle": req.target_handle.as_deref().map(|h| format!("@{}", clip_bytes(h, 64))),
         },
-        "verified_user_request": clip_bytes(&req.request_text, 1600),
+        "verified_user_request": req.request_text,
         "reference": {
             "issue_id": req.reference.issue_id.as_deref().map(|s| clip_bytes(s, 64)),
             "project_id": req.reference.project_id.as_deref().map(|s| clip_bytes(s, 64)),
@@ -1062,7 +1142,22 @@ pub(crate) fn build_mcp_request_classifier_state(
     if redacted.count > 0 {
         return Err("secret_redacted");
     }
-    Ok(clip_bytes(&redacted.text, MAX_STATE_BYTES))
+    if redacted.text.len() > MAX_STATE_BYTES {
+        return Err("request_too_long");
+    }
+    Ok(redacted.text)
+}
+
+fn safe_prompt_request_text(text: &str, redactor: &Redactor) -> String {
+    let redacted = redactor.redact(Some(text)).text;
+    if redacted.len() <= MAX_VERIFIED_REQUEST_BYTES {
+        redacted
+    } else {
+        format!(
+            "{} [truncated; ask user to confirm full request]",
+            clip_bytes(&redacted, MAX_VERIFIED_REQUEST_BYTES)
+        )
+    }
 }
 
 fn request_triggers_redactor(req: &VerifiedMcpRequest, redactor: &Redactor) -> bool {
@@ -1199,11 +1294,33 @@ mod tests {
             None
         );
 
+        // Mention ONLY inside inline code, nested list blockquote, list fence,
+        // or indented code block must be rejected.
+        assert_eq!(
+            extract_direct_mention_request("`@patterm please investigate this`", "patterm"),
+            None
+        );
+        assert_eq!(
+            extract_direct_mention_request("1. > @patterm please investigate this", "patterm"),
+            None
+        );
+        assert_eq!(
+            extract_direct_mention_request(
+                "1. ```\n   @patterm please investigate this\n   ```",
+                "patterm"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_direct_mention_request("    @patterm please investigate this", "patterm"),
+            None
+        );
+
         // Escaped underscore handles match like Erode's parser.
         assert_eq!(
             extract_direct_mention_request(r"@code\_bot please investigate this", "code_bot")
                 .as_deref(),
-            Some(r"@code\_bot please investigate this")
+            Some("@code_bot please investigate this")
         );
     }
 
@@ -1966,6 +2083,21 @@ mod tests {
                     .await
                     .expect("deliver secret");
                 assert_eq!(*calls.lock().expect("test"), 0);
+
+                // Long brief (> 1,600 bytes) with closing restriction must escalate
+                // without calling the classifier or authorizing clipped text.
+                let long_body = format!(
+                    "@patterm please investigate {} — do not edit any files yet",
+                    "context ".repeat(240)
+                );
+                assert!(long_body.len() > MAX_VERIFIED_REQUEST_BYTES);
+                fixture.lock().expect("test").issue_response["issue"]["comments"][0]["body"] =
+                    json!(long_body);
+                app.bots_relay
+                    .deliver_mcp_event(&app, &mention_event(&server_id, "evt-too-long"))
+                    .await
+                    .expect("deliver too long");
+                assert_eq!(*calls.lock().expect("test"), 0);
             }
 
             // C. Classifier HTTP 500 -> fail closed to confirmation required.
@@ -1986,19 +2118,44 @@ mod tests {
                 .decisions(&app.db, &AutoPermissionDecisionsQuery::default())
                 .await
                 .expect("test");
-            assert_eq!(page.total, 4);
+            assert_eq!(page.total, 5);
             assert!(page.items.iter().all(|row| row.decision == "escalated"));
+            assert!(
+                page.items
+                    .iter()
+                    .any(|row| row.source == "rule:request_too_long")
+            );
             assert!(page.items.iter().all(|row| {
                 !row.action_summary
                     .contains("sk-abcdefghijklmnopqrstuvwxyz123456")
             }));
-            assert!(
-                prompts
-                    .lock()
-                    .expect("test")
-                    .iter()
-                    .all(|prompt| prompt.contains("confirmation required"))
-            );
+            {
+                let sent = prompts.lock().expect("test");
+                assert!(
+                    sent.iter()
+                        .all(|prompt| prompt.contains("confirmation required"))
+                );
+                assert!(
+                    sent.iter()
+                        .all(|prompt| !prompt.contains("sk-abcdefghijklmnopqrstuvwxyz123456")),
+                    "detected credential must never appear raw in confirmation prompts"
+                );
+            }
+
+            // D. Off mode also redacts detected credentials before sending confirmation prompt.
+            set_auto_mode(&app, AutoPermissionMode::Off, None).await;
+            fixture.lock().expect("test").issue_response["issue"]["comments"][0]["body"] =
+                json!("@patterm debug sk-abcdefghijklmnopqrstuvwxyz123456 please");
+            app.bots_relay
+                .deliver_mcp_event(&app, &mention_event(&server_id, "evt-off-secret"))
+                .await
+                .expect("deliver off secret");
+            {
+                let sent = prompts.lock().expect("test");
+                let last = sent.last().expect("prompt");
+                assert!(last.contains("confirmation required"));
+                assert!(!last.contains("sk-abcdefghijklmnopqrstuvwxyz123456"));
+            }
 
             app.external.stop().await;
         }
@@ -2273,6 +2430,135 @@ mod tests {
                 "rule:assistant_unavailable"
             );
             app2.external.stop().await;
+        }
+
+        #[tokio::test]
+        async fn denied_or_ask_verification_tools_are_never_called_and_keep_notification_status() {
+            let fixture = Arc::new(Mutex::new(McpFixture::default()));
+            let (_dir, app, server_id, prompts) = build_harness(Arc::clone(&fixture), true).await;
+            set_auto_mode(&app, AutoPermissionMode::On, Some("test-auto-key")).await;
+
+            // Owner denies `get_issue` -> neither `get_issue` nor `whoami` is called.
+            crate::mcp::permissions::set_tool_policy(
+                &app.db,
+                &server_id,
+                "get_issue",
+                Some(McpToolPolicy::Deny),
+            )
+            .await
+            .expect("deny get_issue");
+            app.bots_relay
+                .deliver_mcp_event(&app, &mention_event(&server_id, "evt-deny-get-issue"))
+                .await
+                .expect("deliver");
+            assert!(
+                fixture
+                    .lock()
+                    .expect("test")
+                    .tool_calls
+                    .lock()
+                    .expect("test")
+                    .is_empty(),
+                "denied get_issue must prevent unattended verification calls"
+            );
+
+            // Allow `get_issue` again, but set `whoami` to Ask -> `whoami` and `get_issue`
+            // must not be called and event stays an ordinary notification.
+            crate::mcp::permissions::set_tool_policy(&app.db, &server_id, "get_issue", None)
+                .await
+                .expect("reset get_issue");
+            crate::mcp::permissions::set_tool_policy(
+                &app.db,
+                &server_id,
+                "whoami",
+                Some(McpToolPolicy::Ask),
+            )
+            .await
+            .expect("ask whoami");
+            app.bots_relay
+                .deliver_mcp_event(&app, &mention_event(&server_id, "evt-ask-whoami"))
+                .await
+                .expect("deliver");
+            assert!(
+                fixture
+                    .lock()
+                    .expect("test")
+                    .tool_calls
+                    .lock()
+                    .expect("test")
+                    .is_empty(),
+                "ask-policy whoami must prevent unattended verification calls"
+            );
+
+            {
+                let sent = prompts.lock().expect("test");
+                assert_eq!(sent.len(), 2);
+                assert!(
+                    sent.iter()
+                        .all(|p| p.starts_with("[External MCP event from erode:"))
+                );
+            }
+            app.external.stop().await;
+        }
+
+        #[tokio::test]
+        async fn busy_assistant_queues_confirmation_text_only_and_downgrades_audit() {
+            let fixture = Arc::new(Mutex::new(McpFixture::default()));
+            let (_dir, app, server_id, prompts) = build_harness(Arc::clone(&fixture), true).await;
+            set_auto_mode(&app, AutoPermissionMode::On, Some("test-auto-key")).await;
+            let _fake_http = app.http.fake(|_| {
+                OutboundHttp::response()
+                    .status(200)
+                    .body(allow_verdict_body())
+            });
+
+            // Seed an existing held prompt backlog so `send` queues into
+            // `integrated_held_prompts` (same `hold()` path as a Busy/compacting reply).
+            sqlx::query(
+                "insert into integrated_held_prompts (process_id, message_id, payload, payload_hash, turn_kind, created_at)
+                 values ('process_assistant', 'msg-existing', '{\"text\":\"earlier\"}', 'hash-earlier', 'compaction', '2026-12-30T00:00:00.000Z')",
+            )
+            .execute(app.db.write())
+            .await
+            .expect("seed backlog");
+
+            let sent = app
+                .bots_relay
+                .deliver_mcp_event(&app, &mention_event(&server_id, "evt-busy"))
+                .await
+                .expect("deliver busy");
+            assert_eq!(sent.delivery, DeliveryOutcome::Held);
+
+            // Turning Auto mode Off cannot allow a stale queued authorization to fire:
+            // the persisted held row itself must contain ONLY confirmation-required text.
+            set_auto_mode(&app, AutoPermissionMode::Off, None).await;
+            let held_payload: String = sqlx::query_scalar(
+                "select payload from integrated_held_prompts
+                 where process_id = 'process_assistant' and message_id != 'msg-existing'
+                 order by rowid desc limit 1",
+            )
+            .fetch_one(app.db.read())
+            .await
+            .expect("held payload");
+            assert!(
+                held_payload.contains("confirmation required"),
+                "{held_payload}"
+            );
+            assert!(
+                !held_payload.contains("authorized by Auto mode"),
+                "queued prompt must never persist an authorized Auto mode prompt: {held_payload}"
+            );
+
+            let decisions = app
+                .auto_permissions
+                .decisions(&app.db, &AutoPermissionDecisionsQuery::default())
+                .await
+                .expect("test");
+            assert_eq!(decisions.total, 1);
+            assert_eq!(decisions.items[0].decision, "escalated");
+            assert_eq!(decisions.items[0].source, "rule:assistant_busy_queued");
+            let _ = prompts;
+            app.external.stop().await;
         }
     }
 }
