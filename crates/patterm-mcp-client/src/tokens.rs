@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value};
 
 use crate::config::{Auth, ServerConfig, ServerSource};
-use crate::credentials::{CredentialRecord, CredentialStore};
+use crate::credentials::{AccountClaims, CredentialRecord, CredentialStore};
 use crate::error::Error;
 use crate::wire::{self, Discovery, Object, TokenError};
 
@@ -375,6 +375,16 @@ impl Tokens {
     /// transient refresh errors or normal token rotation.
     pub fn identity_generation(&self, server_id: &str) -> u64 {
         self.core.identity_generation(server_id)
+    }
+
+    /// Non-secret authenticated account claims stored with the server's active
+    /// OAuth tokens, if any. Never exposes access or refresh tokens.
+    pub async fn account_claims(&self, server_id: &str) -> Option<AccountClaims> {
+        self.core
+            .record(server_id)
+            .await
+            .ok()
+            .and_then(|record| record.account_claims())
     }
 
     /// The tokens Patterm holds for a server, to cut out of error text.
