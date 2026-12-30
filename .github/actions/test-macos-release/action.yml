@@ -15,7 +15,6 @@ runs:
       env:
         PROFILE: ${{ inputs.profile }}
       run: |
-        # Homebrew has no build of it for Intel Macs.
         tools="$RUNNER_TEMP/minisign"
         curl --fail --silent --show-error --location --retry 3 --create-dirs --output "$tools/minisign.zip" \
           https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-macos.zip
@@ -41,7 +40,6 @@ runs:
       env:
         CHECK_APP: ${{ inputs.check-app }}
       run: |
-        case "$(uname -m)" in arm64) ARCH=arm64 ;; *) ARCH=x64 ;; esac
         export PATTERM_PORT=18797 PATTERM_DATA_DIR="$RUNNER_TEMP/patterm-data"
         home="$(cd "$RUNNER_TEMP" && pwd -P)/patterm"
         service="$home/current/target/release/patterm-service"
@@ -120,7 +118,7 @@ runs:
         grep -qx 'KEPT="yes"' "$home/patterm.env"
         # As the server starts an update: a job of its own.
         release="$RUNNER_TEMP/releases/0.0.3"
-        zip="$release/patterm-0.0.3-macos-$ARCH.zip"
+        zip="$release/patterm-0.0.3-macos-arm64.zip"
         sha="$(cut -d' ' -f1 "$zip.sha256")"
         result="$RUNNER_TEMP/update.result"
         python3 - "$RUNNER_TEMP/update.plist" "$service" job --unit patterm-update-ci --log "$RUNNER_TEMP/update.log" --result "$result" -- \

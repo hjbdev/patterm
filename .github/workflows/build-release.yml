@@ -200,15 +200,7 @@ jobs:
   # Compiles and packages on one runner, so it waits for the browser client first.
   macos:
     needs: rune
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -241,7 +233,7 @@ jobs:
           check-app: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-${{ matrix.arch }}
+          name: macos-arm64
           path: |
             ${{ runner.temp }}/release/patterm-*
             ${{ runner.temp }}/release/install-macos.sh

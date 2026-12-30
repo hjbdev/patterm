@@ -139,11 +139,11 @@ const fonts = JSON.parse(readFileSync(path.join(root, 'ui/assets/fonts/manifest.
 const targets = {
   'Cargo.toml': [
     'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
-    'x86_64-apple-darwin', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc'
+    'aarch64-apple-darwin', 'x86_64-pc-windows-msvc'
   ],
   'ui/Cargo.toml': [
     'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
-    'x86_64-apple-darwin', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc',
+    'aarch64-apple-darwin', 'x86_64-pc-windows-msvc',
     'wasm32-unknown-unknown', 'aarch64-linux-android'
   ]
 };

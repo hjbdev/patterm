@@ -55,7 +55,8 @@ while (( $# )); do
   shift 2
 done
 [[ "$(uname -s)" == Darwin ]] || fail 'this installer requires macOS'
-case "$(uname -m)" in arm64) ARCH=arm64 ;; x86_64) ARCH=x64 ;; *) fail "no Patterm release for $(uname -m)" ;; esac
+[[ "$(uname -m)" == arm64 ]] || fail 'Patterm requires Apple silicon. On an Apple silicon Mac, run this installer in a native terminal without Rosetta.'
+ARCH=arm64
 [[ "$PUBLIC_KEY" != @* ]] || fail 'run the install-macos.sh attached to a release'
 [[ -z "$VERSION" || "$VERSION" =~ $VERSION_PATTERN ]] || fail 'invalid requested version'
 IN_APP=false
