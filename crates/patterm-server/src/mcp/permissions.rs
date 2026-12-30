@@ -207,6 +207,7 @@ struct Pending {
     server_name: String,
     tool_name: String,
     destructive: bool,
+    untrusted_external_context: bool,
     args: Value,
     permission: Permission,
     decide: oneshot::Sender<Decision>,
@@ -312,7 +313,8 @@ impl Approvals {
                 server_key: PATTERM_SERVER.to_owned(),
                 server_name: PATTERM_SERVER.to_owned(),
                 tool_name: ask.tool_name.to_owned(),
-                destructive: false,
+                destructive: ask.destructive,
+                untrusted_external_context: true,
                 args: ask.args.clone(),
                 permission,
                 decide,
@@ -387,6 +389,7 @@ impl Approvals {
                 server_name: "automation".to_owned(),
                 tool_name: "automation_create".to_owned(),
                 destructive: true,
+                untrusted_external_context: false,
                 args: args.cloned().unwrap_or(Value::Null),
                 permission,
                 decide,
@@ -420,6 +423,10 @@ impl Approvals {
         let id = format!("{APPROVAL_ID_PREFIX}{}", uuid::Uuid::new_v4());
         let (decide, decision) = oneshot::channel();
         let destructive = ask.hint.starts_with("Destructive ");
+        let untrusted_external_context = app
+            .bots
+            .has_external_context(&app.db, None, process_id)
+            .await;
         lock(&self.pending).insert(
             id.clone(),
             Pending {
@@ -428,6 +435,7 @@ impl Approvals {
                 server_name: ask.server_name.to_owned(),
                 tool_name: ask.tool_name.to_owned(),
                 destructive,
+                untrusted_external_context,
                 args: args.clone(),
                 permission: card(&id, ask, args),
                 decide,
@@ -476,6 +484,7 @@ impl Approvals {
             server_name: pending.server_name.clone(),
             tool_name: pending.tool_name.clone(),
             destructive: pending.destructive,
+            untrusted_external_context: pending.untrusted_external_context,
             args: pending.args.clone(),
         })
     }
@@ -564,6 +573,7 @@ pub struct ActionAsk<'a> {
     pub tool_kind: &'a str,
     pub action: &'a str,
     pub once_label: &'a str,
+    pub destructive: bool,
     pub detail: Option<&'a str>,
     pub command: Option<&'a str>,
     pub cwd: Option<&'a str>,

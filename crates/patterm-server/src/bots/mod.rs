@@ -839,7 +839,16 @@ impl Bots {
             )
             .await;
             match resumed {
-                Ok(launched) => return self.launched(app, &bot.id, launched).await,
+                Ok(launched) => {
+                    self.carry_external_context(
+                        &app.db,
+                        &bot.id,
+                        &previous.session_id,
+                        &launched.process_id,
+                    )
+                    .await;
+                    return self.launched(app, &bot.id, launched).await;
+                }
                 // Codex returned a thread ID before its first turn saved a
                 // rollout. Nothing native exists to keep, so start fresh.
                 Err(AppError::Internal(ref error))

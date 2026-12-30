@@ -129,13 +129,41 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             "spawn_agent: resuming a conversation requires an active agent",
         ));
     }
-    let worktree_id = if resuming {
+    let instructions = instructions(
+        &args.agent_instructions,
+        args.prompt.as_deref(),
+        args.detached,
+        resuming,
+    );
+    // Detaching only drops the parent link; project, worktree and actor
+    // still come from the caller.
+    let parent_process_id = if args.detached {
         None
     } else {
-        match args.worktree_id.as_deref().filter(|id| !id.is_empty()) {
+        caller.process_id.clone()
+    };
+    let (prepared_resume, worktree_id) = if resuming {
+        let prepared = crate::agents::resume::prepare(
+            &call.app,
+            crate::agents::resume::Conversation {
+                conversation_id: args.conversation_id.clone().unwrap_or_default(),
+                project_id: project_id.clone(),
+                actor_id: Some(caller.session_id.clone()),
+                parent_process_id: parent_process_id.clone(),
+                name: args.name.clone(),
+                initial_prompt: Some(instructions.clone()),
+                replace_process_id: None,
+            },
+        )
+        .await?;
+        let wt = prepared.worktree_id().map(str::to_owned);
+        (Some(prepared), wt)
+    } else {
+        let wt = match args.worktree_id.as_deref().filter(|id| !id.is_empty()) {
             Some(worktree_id) => Some(caller.worktree_for(&call.app.db, worktree_id).await?),
             None => None,
-        }
+        };
+        (None, wt)
     };
     if (caller.is_assistant() || caller.is_bot())
         && let Some(process_id) = caller.process_id.as_deref()
@@ -152,19 +180,28 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
                 .await?;
         let (project_name, project_path) =
             project_meta.unwrap_or_else(|| (project_id.clone(), None));
-        let target_cwd = match worktree_id.as_deref() {
-            Some(wt_id) => sqlx::query_scalar("select worktree_path from worktrees where id = ?")
-                .bind(wt_id)
-                .fetch_optional(call.app.db.read())
-                .await?
-                .or(project_path),
-            None => project_path,
+        let target_cwd = match prepared_resume
+            .as_ref()
+            .and_then(|prepared| prepared.cwd().map(str::to_owned))
+        {
+            Some(cwd) => Some(cwd),
+            None => match worktree_id.as_deref() {
+                Some(wt_id) => {
+                    sqlx::query_scalar("select worktree_path from worktrees where id = ?")
+                        .bind(wt_id)
+                        .fetch_optional(call.app.db.read())
+                        .await?
+                        .or(project_path)
+                }
+                None => project_path,
+            },
         };
         let label = args
             .name
             .as_deref()
             .map(str::trim)
-            .filter(|name| !name.is_empty());
+            .filter(|name| !name.is_empty())
+            .or_else(|| prepared_resume.as_ref().and_then(|p| p.name()));
         let action = match (resuming, label) {
             (true, Some(name)) => format!("Resume agent in {project_name}: {name}"),
             (true, None) => format!("Resume agent in {project_name}"),
@@ -181,8 +218,11 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
+        let resolved_agent = args
+            .agent
+            .or_else(|| prepared_resume.as_ref().and_then(|p| p.harness()));
         let mut detail_parts = vec![format!("Project: {project_name}")];
-        if let Some(agent) = args.agent {
+        if let Some(agent) = resolved_agent {
             detail_parts.push(format!("Harness: {}", agent.as_str()));
         }
         if let Some(preset) = trimmed(&args.preset) {
@@ -205,6 +245,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             } else {
                 "Start agent"
             },
+            destructive: false,
             detail: Some(&detail),
             command: (!raw_brief.is_empty()).then_some(raw_brief.as_str()),
             cwd: target_cwd.as_deref(),
@@ -212,15 +253,16 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             args: json!({
                 "project_id": project_id,
                 "project_name": project_name,
-                "agent": args.agent.map(|h| h.as_str()),
+                "agent": resolved_agent.map(|h| h.as_str()),
                 "preset": trimmed(&args.preset),
                 "model": trimmed(&args.model),
                 "reasoning": trimmed(&args.reasoning),
                 "service_tier": trimmed(&args.service_tier),
                 "worktree_id": worktree_id,
+                "cwd": target_cwd,
                 "conversation_id": args.conversation_id,
                 "detached": args.detached,
-                "name": args.name,
+                "name": label,
                 "agent_instructions": args.agent_instructions,
                 "prompt": args.prompt,
             }),
@@ -231,33 +273,8 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             .await
             .map_err(AppError::refused)?;
     }
-    let instructions = instructions(
-        &args.agent_instructions,
-        args.prompt.as_deref(),
-        args.detached,
-        resuming,
-    );
-    // Detaching only drops the parent link; project, worktree and actor
-    // still come from the caller.
-    let parent_process_id = if args.detached {
-        None
-    } else {
-        caller.process_id.clone()
-    };
-    if resuming {
-        let resumed = crate::agents::resume::resume(
-            &call.app,
-            crate::agents::resume::Conversation {
-                conversation_id: args.conversation_id.clone().unwrap_or_default(),
-                project_id,
-                actor_id: Some(caller.session_id.clone()),
-                parent_process_id: parent_process_id.clone(),
-                name: args.name.clone(),
-                initial_prompt: Some(instructions),
-                replace_process_id: None,
-            },
-        )
-        .await?;
+    if let Some(prepared) = prepared_resume {
+        let resumed = crate::agents::resume::launch_prepared(&call.app, prepared).await?;
         let mut info = json!({
             "process_id": resumed.process_id,
             "name": resumed.name,

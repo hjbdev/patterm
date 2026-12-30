@@ -385,6 +385,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             tool_kind: "spawn_process",
             action: &action,
             once_label: "Start process",
+            destructive: false,
             detail: Some(&detail),
             command: command.as_deref(),
             cwd: target_cwd.as_deref(),

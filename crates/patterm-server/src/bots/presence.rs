@@ -91,11 +91,61 @@ impl super::Bots {
         bot_id: &str,
         process_id: &str,
     ) {
+        lock(&self.presence.pending_external_clear).remove(process_id);
         lock(&self.presence.external_context).insert(process_id.to_owned());
         if let Err(error) =
             crate::settings::store(db, &external_context_key(bot_id), process_id).await
         {
             tracing::warn!(%error, bot_id, process_id, "could not persist bot external-context flag");
+        }
+    }
+
+    /// Defers clearing untrusted external-event context until `process_id`
+    /// reaches idle/error, so a mid-turn user steer never drops the gate while
+    /// an external-event model step is still running.
+    pub fn defer_clear_external_context(&self, process_id: &str) {
+        lock(&self.presence.pending_external_clear).insert(process_id.to_owned());
+    }
+
+    /// Applies any deferred external-context clear once `process_id` reaches
+    /// `idle` or `error` (unless a newer external event cancelled it).
+    pub async fn finish_pending_external_clear(
+        &self,
+        db: &crate::database::Database,
+        process_id: &str,
+    ) {
+        if lock(&self.presence.pending_external_clear).remove(process_id) {
+            self.clear_external_context(db, None, process_id).await;
+        }
+    }
+
+    /// Carries an active external-context mark from `previous_session_id` to
+    /// `new_process_id` when resuming the same bot conversation thread.
+    pub async fn carry_external_context(
+        &self,
+        db: &crate::database::Database,
+        bot_id: &str,
+        previous_session_id: &str,
+        new_process_id: &str,
+    ) {
+        let prev_process_id: Option<String> =
+            sqlx::query_scalar("select process_id from sessions where id = ?")
+                .bind(previous_session_id)
+                .fetch_optional(db.read())
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+        let Some(prev_process_id) = prev_process_id else {
+            return;
+        };
+        if self
+            .has_external_context(db, Some(bot_id), &prev_process_id)
+            .await
+        {
+            lock(&self.presence.external_context).remove(&prev_process_id);
+            lock(&self.presence.pending_external_clear).remove(&prev_process_id);
+            self.mark_external_context(db, bot_id, new_process_id).await;
         }
     }
 
@@ -107,6 +157,7 @@ impl super::Bots {
         bot_id: Option<&str>,
         process_id: &str,
     ) {
+        lock(&self.presence.pending_external_clear).remove(process_id);
         lock(&self.presence.external_context).remove(process_id);
         let resolved_bot = match bot_id {
             Some(id) => Some(id.to_owned()),
@@ -163,6 +214,7 @@ pub struct Tracker {
     interrupted: Mutex<HashSet<String>>,
     auto_nudged: Mutex<HashSet<String>>,
     external_context: Mutex<HashSet<String>>,
+    pending_external_clear: Mutex<HashSet<String>>,
 }
 
 fn external_context_key(bot_id: &str) -> String {
@@ -335,6 +387,7 @@ impl Tracker {
     pub fn forget(&self, app: &App, process_id: &str) {
         self.clear_turn_nudge(process_id);
         lock(&self.external_context).remove(process_id);
+        lock(&self.pending_external_clear).remove(process_id);
         let clear_bot = {
             let mut guard = lock(&self.by_process);
             guard

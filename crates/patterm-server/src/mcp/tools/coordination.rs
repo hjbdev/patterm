@@ -361,38 +361,83 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
             .has_external_context(&call.app.db, sender.bot_id.as_deref(), process_id)
             .await
     {
-        let target_meta: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-            "select p.name, p.cwd, pr.name
+        #[derive(sqlx::FromRow)]
+        struct TargetMeta {
+            kind: String,
+            name: Option<String>,
+            cwd: Option<String>,
+            project_name: Option<String>,
+            has_session: i64,
+        }
+        let target_meta = sqlx::query_as::<_, TargetMeta>(
+            "select p.kind, p.name, p.cwd, pr.name as project_name,
+                    exists(select 1 from sessions where sessions.process_id = p.id) as has_session
              from processes p
              left join projects pr on pr.id = p.project_id
-             where p.id = ?",
+             where p.id = ? or p.pty_process_id = ?
+             order by p.status = 'running' desc limit 1",
         )
+        .bind(&target_id)
         .bind(&target_id)
         .fetch_optional(call.app.db.read())
         .await?;
-        let (target_name, target_cwd, project_name) = target_meta.unwrap_or((None, None, None));
+        let (target_kind, target_name, target_cwd, project_name, is_agent) = match target_meta {
+            Some(meta) => {
+                let is_agent = meta.kind == "agent" || meta.has_session != 0;
+                (
+                    Some(meta.kind),
+                    meta.name,
+                    meta.cwd,
+                    meta.project_name,
+                    is_agent,
+                )
+            }
+            None => (None, None, None, None, false),
+        };
         let label = target_name
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .unwrap_or(&target_id);
-        let action = match project_name.as_deref() {
-            Some(project) => format!("Message agent {label} in {project}"),
-            None => format!("Message agent {label}"),
+        let (tool_kind, action, once_label, detail) = if is_agent {
+            let action = match project_name.as_deref() {
+                Some(project) => format!("Message agent {label} in {project}"),
+                None => format!("Message agent {label}"),
+            };
+            (
+                "send_message",
+                action,
+                "Send message",
+                format!("Target agent: {target_id}"),
+            )
+        } else {
+            let kind = target_kind.as_deref().unwrap_or("process");
+            let action = match project_name.as_deref() {
+                Some(project) => format!("Send terminal input to {label} in {project}"),
+                None => format!("Send terminal input to {label}"),
+            };
+            (
+                "send_input",
+                action,
+                "Send input",
+                format!("Target {kind}: {target_id} (submits input directly to PTY)"),
+            )
         };
-        let detail = format!("Target process: {target_id}");
         let resources = vec![target_id.clone()];
         let ask = ActionAsk {
             tool_name: "send_message",
-            tool_kind: "send_message",
+            tool_kind,
             action: &action,
-            once_label: "Send message",
+            once_label,
+            destructive: !is_agent,
             detail: Some(&detail),
             command: Some(args.message.as_str()),
             cwd: target_cwd.as_deref(),
             resources: &resources,
             args: json!({
                 "target_process_id": target_id,
+                "target_kind": target_kind,
+                "is_terminal_input": !is_agent,
                 "target_name": target_name,
                 "project_name": project_name,
                 "message": args.message,

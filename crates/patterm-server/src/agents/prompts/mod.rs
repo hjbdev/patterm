@@ -582,9 +582,9 @@ impl Agents {
             .native_send(app, process_id, message_id, resolved)
             .await
         {
-            Ok(()) => {
+            Ok(was_active) => {
                 let sent = accepted(message_id);
-                self.admitted(app, process_id, resolved).await;
+                self.admitted(app, process_id, resolved, was_active).await;
                 if let Some(hash) = hash
                     && let Err(error) = record(
                         &app.db,
@@ -663,7 +663,7 @@ impl Agents {
         process_id: &str,
         message_id: &str,
         resolved: &Resolved,
-    ) -> Result<(), Failed> {
+    ) -> Result<bool, Failed> {
         // Before the harness can stream a status for this turn.
         {
             let mut preserved = lock(&self.preserved_attention);
@@ -679,6 +679,15 @@ impl Agents {
             lock(&self.preserved_attention).remove(process_id);
             return Err(Failed::Rejected(error));
         }
+        let was_active: bool = sqlx::query_scalar(
+            "select activity not in ('idle', 'error') from processes where id = ?",
+        )
+        .bind(process_id)
+        .fetch_optional(app.db.read())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
         let mut granted = Granted::default();
         let mut finished = None;
         let mut marked_external: Option<(String, bool)> = None;
@@ -762,7 +771,7 @@ impl Agents {
         if let Err(Failed::Rejected(_)) = &sent {
             lock(&self.preserved_attention).remove(process_id);
         }
-        sent
+        sent.map(|()| was_active)
     }
 
     /// Text typed to an agent by Patterm on someone's behalf: a message,
@@ -885,8 +894,8 @@ impl Agents {
             .native_send(app, process_id, &message_id, &resolved)
             .await
         {
-            Ok(()) => {
-                self.admitted(app, process_id, &resolved).await;
+            Ok(was_active) => {
+                self.admitted(app, process_id, &resolved, was_active).await;
                 Ok(())
             }
             // The parent may have it: keep the offer's deadline rather than
@@ -988,7 +997,7 @@ impl Agents {
 
     /// The agent took a prompt: it's working unless a prompt still waits on
     /// the user, and its title may follow.
-    async fn admitted(&self, app: &App, process_id: &str, resolved: &Resolved) {
+    async fn admitted(&self, app: &App, process_id: &str, resolved: &Resolved, was_active: bool) {
         self.admitted_inner(
             app,
             process_id,
@@ -998,6 +1007,7 @@ impl Agents {
             resolved.is_bot_nudge,
             resolved.from_owner,
             resolved.external_event,
+            was_active,
         )
         .await;
     }
@@ -1016,6 +1026,7 @@ impl Agents {
             false,
             false,
             false,
+            false,
         )
         .await;
     }
@@ -1031,6 +1042,7 @@ impl Agents {
         is_bot_nudge: bool,
         from_owner: bool,
         external_event: bool,
+        was_active: bool,
     ) {
         if !is_bot_nudge {
             match bot_turn_origin {
@@ -1038,9 +1050,13 @@ impl Agents {
                     if let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await {
                         app.bots.mark_user_turn(app, &bot_id, process_id);
                         if !external_event {
-                            app.bots
-                                .clear_external_context(&app.db, Some(&bot_id), process_id)
-                                .await;
+                            if was_active {
+                                app.bots.defer_clear_external_context(process_id);
+                            } else {
+                                app.bots
+                                    .clear_external_context(&app.db, Some(&bot_id), process_id)
+                                    .await;
+                            }
                         }
                     } else {
                         app.bots.clear_turn_nudge(process_id);
@@ -1059,9 +1075,13 @@ impl Agents {
                         && !external_event
                         && let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await
                     {
-                        app.bots
-                            .clear_external_context(&app.db, Some(&bot_id), process_id)
-                            .await;
+                        if was_active {
+                            app.bots.defer_clear_external_context(process_id);
+                        } else {
+                            app.bots
+                                .clear_external_context(&app.db, Some(&bot_id), process_id)
+                                .await;
+                        }
                     }
                 }
             }

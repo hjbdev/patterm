@@ -27,6 +27,7 @@ pub struct McpPermissionInfo {
     pub server_name: String,
     pub tool_name: String,
     pub destructive: bool,
+    pub untrusted_external_context: bool,
     pub args: Value,
 }
 
@@ -974,6 +975,7 @@ mod tests {
             server_name: "patterm".into(),
             tool_name: "todo_list".into(),
             destructive: false,
+            untrusted_external_context: false,
             args: json!({}),
         });
         assert!(matches!(
@@ -1115,6 +1117,7 @@ mod tests {
                 server_name: "patterm".into(),
                 tool_name: "spawn_agent".into(),
                 destructive: false,
+                untrusted_external_context: true,
                 args: json!({
                     "project_id": "project_a",
                     "detached": detached,

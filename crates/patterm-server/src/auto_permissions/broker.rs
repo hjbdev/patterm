@@ -199,11 +199,7 @@ impl PermissionBroker {
             return;
         }
 
-        let latest_user_prompt = if untrusted_external_context {
-            None
-        } else {
-            latest_message_text(&snapshot.messages, Role::User)
-        };
+        let raw_latest_user_prompt = latest_message_text(&snapshot.messages, Role::User);
         let recent_assistant_intent = latest_message_text(&snapshot.messages, Role::Assistant);
         let turn_boundary = snapshot.last_turn_boundary_at.clone().unwrap_or_default();
 
@@ -215,14 +211,20 @@ impl PermissionBroker {
             let mcp = Approvals::handles(&perm.id)
                 .then(|| app.approvals.inspect_pending(&perm.id))
                 .flatten();
+            let perm_untrusted = untrusted_external_context
+                || mcp.as_ref().is_some_and(|m| m.untrusted_external_context);
             let ctx = EvalContext {
                 harness: harness.to_owned(),
                 session_role: session_role.to_owned(),
                 project_name: project_name.to_owned(),
                 cwd: cwd.to_owned(),
                 worktrees: worktrees.to_vec(),
-                untrusted_external_context,
-                latest_user_prompt: latest_user_prompt.clone(),
+                untrusted_external_context: perm_untrusted,
+                latest_user_prompt: if perm_untrusted {
+                    None
+                } else {
+                    raw_latest_user_prompt.clone()
+                },
                 recent_assistant_intent: recent_assistant_intent.clone(),
                 permission: perm.clone(),
                 mcp,

@@ -3754,7 +3754,177 @@ async fn external_mcp_event_preserves_focus_user_flows_and_project_scope() {
         .expect("reject");
     assert!(gated.await.expect("join").is_err());
 
-    // 4. Normal user-initiated turn (`send_bot_input`) clears external context, so
+    // 4. Mid-turn user steer while assistant is still working must NOT drop the gate
+    // until the active turn reaches idle; only a user turn from idle clears immediately.
+    script
+        .replies
+        .lock()
+        .expect("replies")
+        .push_back(PromptReply::Accepted);
+    app.agents
+        .send_bot_input(
+            &app,
+            &assistant_pid,
+            "Unrelated mid-turn steer while event turn is still working".to_owned(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("send mid-turn steer");
+    assert!(
+        app.bots
+            .has_external_context(&app.db, Some("assistant"), &assistant_pid)
+            .await,
+        "mid-turn user steer must keep external context active while turn is working"
+    );
+    // Transitioning to idle applies the deferred clear.
+    app.agents
+        .set_activity(&app, &assistant_pid, "idle", true, false)
+        .await
+        .expect("mark idle");
+    assert!(
+        !app.bots
+            .has_external_context(&app.db, Some("assistant"), &assistant_pid)
+            .await,
+        "deferred user clear should take effect once the turn reaches idle"
+    );
+
+    // 5. Reading held Focus items containing `mcp-event:*` via `assistant_focus` while still
+    // focused marks external context immediately so delegation cannot bypass the gate.
+    inbox::set_focus(&app.db, "assistant", true)
+        .await
+        .expect("enable focus again");
+    let held_event2 = ExternalEvent {
+        server_id: "srv_other".to_owned(),
+        server_name: "other-mcp".to_owned(),
+        event_id: "evt-focus-read-1".to_owned(),
+        name: "work.assigned".to_owned(),
+        timestamp: None,
+        data: json!({ "item": "T-10" }),
+        cursor: None,
+    };
+    assert_eq!(
+        app.bots_relay
+            .deliver_mcp_event(&app, &held_event2)
+            .await
+            .expect("hold second event")
+            .delivery,
+        patterm_protocol::agents::DeliveryOutcome::Held
+    );
+    assert!(
+        !app.bots
+            .has_external_context(&app.db, Some("assistant"), &assistant_pid)
+            .await
+    );
+    app.mcp_tools
+        .call_public("assistant_focus", json!({}), call.clone())
+        .await
+        .expect("read held focus items");
+    assert!(
+        app.bots
+            .has_external_context(&app.db, Some("assistant"), &assistant_pid)
+            .await,
+        "assistant_focus reading a held mcp-event:* item must mark external context"
+    );
+
+    // 6. Same-thread bot resume carries the external-context mark to the new process ID.
+    app.bots
+        .carry_external_context(
+            &app.db,
+            "assistant",
+            "session_assistant",
+            "process_assistant_resumed",
+        )
+        .await;
+    assert!(
+        app.bots
+            .has_external_context(&app.db, Some("assistant"), "process_assistant_resumed")
+            .await,
+        "same-thread bot resume must carry external context to the new process ID"
+    );
+    // Re-mark current process so we test terminal send_message and normal user flow from idle.
+    app.bots
+        .mark_external_context(&app.db, "assistant", &assistant_pid)
+        .await;
+
+    // 7. `send_message` targeting a non-agent terminal process labels it as terminal input,
+    // marks it destructive, and pins untrusted origin even if session flag later clears.
+    sqlx::query(
+        "insert into processes (id, project_id, kind, name, status, activity, cwd, created_at, updated_at) values
+           ('process_shell', 'project_a', 'terminal', 'Dev Shell', 'running', 'idle', ?, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .bind(project_a_dir.to_str().expect("path"))
+    .execute(app.db.write())
+    .await
+    .expect("seed terminal process");
+    let shell_msg = {
+        let tools = app.mcp_tools.clone();
+        let call = call.clone();
+        tokio::spawn(async move {
+            tools
+                .call_public(
+                    "send_message",
+                    json!({
+                        "target_process_id": "process_shell",
+                        "message": "echo hello"
+                    }),
+                    call,
+                )
+                .await
+        })
+    };
+    let shell_perm_id = wait_for_pending_approval(&app, &assistant_pid).await;
+    let shell_card = app
+        .approvals
+        .pending_for(&assistant_pid)
+        .into_iter()
+        .find(|p| p.id == shell_perm_id)
+        .expect("shell card");
+    assert!(
+        shell_card
+            .action
+            .starts_with("Send terminal input to Dev Shell"),
+        "expected terminal input label, got {:?}",
+        shell_card.action
+    );
+    assert_eq!(shell_card.tool_kind.as_deref(), Some("send_input"));
+    let shell_meta = app
+        .approvals
+        .inspect_pending(&shell_perm_id)
+        .expect("pending meta");
+    assert!(shell_meta.destructive);
+    assert!(shell_meta.untrusted_external_context);
+    app.agents
+        .reply_permission(
+            &app,
+            &assistant_pid,
+            &shell_perm_id,
+            PermissionReply::Reject { message: None },
+        )
+        .await
+        .expect("reject terminal input");
+    assert!(shell_msg.await.expect("join").is_err());
+
+    // Wait for async `approvals_changed` to settle activity back to `idle` after the
+    // rejected permission before sending a fresh user turn from idle.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let activity: Option<String> =
+                sqlx::query_scalar("select activity from processes where id = ?")
+                    .bind(&assistant_pid)
+                    .fetch_optional(app.db.read())
+                    .await
+                    .expect("read activity");
+            if activity.as_deref() == Some("idle") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("activity should settle back to idle");
+
+    // 8. Normal user-initiated turn from idle (`send_bot_input`) clears external context, so
     // `spawn_agent` succeeds directly without blocking on a permission card.
     script
         .replies

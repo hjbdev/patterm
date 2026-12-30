@@ -38,12 +38,66 @@ pub async fn resume(app: &App, input: Conversation) -> AppResult<HistoryResumed>
     // Service-owned: an HTTP or MCP disconnect while the resumed CLI starts
     // must still finish recording it and closing a replaced empty tab.
     let app = app.clone();
-    tokio::spawn(async move { resume_agent(&app, input).await })
-        .await
-        .map_err(AppError::internal)?
+    tokio::spawn(async move {
+        let prepared = prepare(&app, input).await?;
+        launch_prepared_inner(&app, prepared).await
+    })
+    .await
+    .map_err(AppError::internal)?
 }
 
-async fn resume_agent(app: &App, input: Conversation) -> AppResult<HistoryResumed> {
+/// Validated and resolved conversation resume target, ready for approval or launch.
+pub(crate) enum Prepared {
+    Sandbox { sandbox_id: String },
+    Local(Box<LocalResume>),
+}
+
+pub(crate) struct LocalResume {
+    harness: HarnessId,
+    project_id: String,
+    worktree_id: Option<String>,
+    cwd: String,
+    actor_id: Option<String>,
+    parent_process_id: Option<String>,
+    name: Option<String>,
+    initial_prompt: Option<String>,
+    resume_id: String,
+    conversation_id: String,
+    replace: Option<String>,
+    decided_at: String,
+}
+
+impl Prepared {
+    pub(crate) fn cwd(&self) -> Option<&str> {
+        match self {
+            Self::Local(local) => Some(local.cwd.as_str()),
+            Self::Sandbox { .. } => None,
+        }
+    }
+
+    pub(crate) fn worktree_id(&self) -> Option<&str> {
+        match self {
+            Self::Local(local) => local.worktree_id.as_deref(),
+            Self::Sandbox { .. } => None,
+        }
+    }
+
+    pub(crate) fn harness(&self) -> Option<HarnessId> {
+        match self {
+            Self::Local(local) => Some(local.harness),
+            Self::Sandbox { .. } => None,
+        }
+    }
+
+    pub(crate) fn name(&self) -> Option<&str> {
+        match self {
+            Self::Local(local) => local.name.as_deref(),
+            Self::Sandbox { .. } => None,
+        }
+    }
+}
+
+pub(crate) async fn prepare(app: &App, input: Conversation) -> AppResult<Prepared> {
     let conversation = app
         .history
         .get()?
@@ -95,14 +149,7 @@ async fn resume_agent(app: &App, input: Conversation) -> AppResult<HistoryResume
         let sandbox_id = sandbox_id.ok_or_else(|| {
             refused("Sandboxed conversation has no sandbox workspace; refusing local fallback")
         })?;
-        let resumed = crate::sandboxes::lifecycle::resume(app, &sandbox_id, false).await?;
-        return Ok(HistoryResumed {
-            session_id: resumed.session_id,
-            process_id: resumed.process_id,
-            harness: resumed.harness,
-            name: resumed.name,
-            replaced_process_id: Some(resumed.replaced_process_id),
-        });
+        return Ok(Prepared::Sandbox { sandbox_id });
     }
 
     // Decided before launching: the new session must not count as the old
@@ -152,26 +199,82 @@ async fn resume_agent(app: &App, input: Conversation) -> AppResult<HistoryResume
                 .filter(|title| !title.is_empty())
         })
         .map(str::to_owned);
+    Ok(Prepared::Local(Box::new(LocalResume {
+        harness,
+        project_id: input.project_id,
+        worktree_id,
+        cwd,
+        actor_id: input.actor_id,
+        parent_process_id: input.parent_process_id,
+        name,
+        initial_prompt: input.initial_prompt,
+        resume_id,
+        conversation_id: conversation.id,
+        replace,
+        decided_at,
+    })))
+}
+
+pub(crate) async fn launch_prepared(app: &App, prepared: Prepared) -> AppResult<HistoryResumed> {
+    let app = app.clone();
+    tokio::spawn(async move { launch_prepared_inner(&app, prepared).await })
+        .await
+        .map_err(AppError::internal)?
+}
+
+async fn launch_prepared_inner(app: &App, prepared: Prepared) -> AppResult<HistoryResumed> {
+    let Prepared::Local(local) = prepared else {
+        let Prepared::Sandbox { sandbox_id } = prepared else {
+            unreachable!()
+        };
+        let resumed = crate::sandboxes::lifecycle::resume(app, &sandbox_id, false).await?;
+        return Ok(HistoryResumed {
+            session_id: resumed.session_id,
+            process_id: resumed.process_id,
+            harness: resumed.harness,
+            name: resumed.name,
+            replaced_process_id: Some(resumed.replaced_process_id),
+        });
+    };
+    let LocalResume {
+        harness,
+        project_id,
+        worktree_id,
+        cwd,
+        actor_id,
+        parent_process_id,
+        name,
+        initial_prompt,
+        resume_id,
+        conversation_id,
+        replace,
+        decided_at,
+    } = *local;
+    if let Some(running) = running(&app.db, harness.as_str(), &resume_id).await? {
+        return Err(refused(format!(
+            "conversation already has a running Patterm agent: {running}"
+        )));
+    }
     let launched = start::start(
         app,
         Request {
             harness: Some(harness),
-            project_id: input.project_id.clone(),
+            project_id,
             worktree_id,
             cwd: Some(cwd),
-            actor_id: input.actor_id,
-            parent_process_id: input.parent_process_id.clone(),
-            session_role: if input.parent_process_id.is_some() {
+            actor_id,
+            parent_process_id: parent_process_id.clone(),
+            session_role: if parent_process_id.is_some() {
                 "child"
             } else {
                 "orchestrator"
             }
             .to_owned(),
             name,
-            initial_prompt: input.initial_prompt,
+            initial_prompt,
             resume: Some(Resume {
                 resume_id,
-                resumed_conversation_id: Some(conversation.id.clone()),
+                resumed_conversation_id: Some(conversation_id),
                 source_session_id: None,
                 reconnect_mcp: false,
                 restore_saved_settings: false,
