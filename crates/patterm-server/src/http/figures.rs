@@ -12,14 +12,15 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use patterm_protocol::figures::{
-    FigureSettings, NativeTemplateExample, NativeTemplatePage, StoredFigure, StoredNativeFigure,
-    TemplateHistory, TemplatePage, TemplatePageQuery,
+    FigureSettings, McpAppResourceReadRequest, McpAppResourceReadResponse, McpAppToolCallRequest,
+    McpAppToolCallResponse, NativeTemplateExample, NativeTemplatePage, StoredFigure,
+    StoredMcpAppFigure, StoredNativeFigure, TemplateHistory, TemplatePage, TemplatePageQuery,
 };
 
 use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
-use crate::figures::{self, TEMPLATE_NAME, native, native_templates, templates};
+use crate::figures::{self, TEMPLATE_NAME, mcp_apps, native, native_templates, templates};
 
 pub fn routes() -> ApiRouter {
     ApiRouter::new()
@@ -34,6 +35,12 @@ pub fn routes() -> ApiRouter {
         .get(
             "/api/native-figure-templates/example",
             native_template_example,
+        )
+        .get("/api/mcp-apps/{sha256}", mcp_app_stored)
+        .post("/api/mcp-apps/{sha256}/tools/call", mcp_app_tool_call)
+        .post(
+            "/api/mcp-apps/{sha256}/resources/read",
+            mcp_app_resource_read,
         )
 }
 
@@ -159,4 +166,37 @@ async fn native_template_example(
                 ),
             )
         })
+}
+
+async fn mcp_app_stored(
+    State(app): State<App>,
+    Path(sha256): Path<String>,
+) -> AppResult<Json<StoredMcpAppFigure>> {
+    mcp_apps::stored(&app.db, &sha256)
+        .await?
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::http(
+                StatusCode::NOT_FOUND,
+                "This MCP App is not saved on this host",
+            )
+        })
+}
+
+async fn mcp_app_tool_call(
+    State(app): State<App>,
+    Path(sha256): Path<String>,
+    ApiJson(input): ApiJson<McpAppToolCallRequest>,
+) -> AppResult<Json<McpAppToolCallResponse>> {
+    Ok(Json(mcp_apps::call_app_tool(&app, &sha256, input).await?))
+}
+
+async fn mcp_app_resource_read(
+    State(app): State<App>,
+    Path(sha256): Path<String>,
+    ApiJson(input): ApiJson<McpAppResourceReadRequest>,
+) -> AppResult<Json<McpAppResourceReadResponse>> {
+    Ok(Json(
+        mcp_apps::read_app_resource(&app, &sha256, input).await?,
+    ))
 }

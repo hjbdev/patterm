@@ -12,7 +12,8 @@ use rmcp::ClientHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ClientRequest,
     ContentBlock, CustomRequest, CustomResult, ExtensionCapabilities, Implementation, JsonObject,
-    ListToolsRequest, PaginatedRequestParams, ServerResult, Tool as McpTool,
+    ListToolsRequest, PaginatedRequestParams, ReadResourceRequest, ReadResourceRequestParams,
+    ResourceContents, ServerResult, Tool as McpTool,
 };
 use rmcp::service::{
     NotificationContext, Peer, RoleClient, RunningServiceCancellationToken, ServiceError,
@@ -23,6 +24,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::ServerConfig;
+use crate::apps::{
+    RawCallResult, ToolUiMeta, UI_EXTENSION_ID, UiResource, client_extension_capability,
+    parse_ui_resource, server_supports_ui,
+};
 use crate::config::{ServerSource, Transport};
 use crate::connect::{ConnectOptions, connect};
 use crate::error::Error;
@@ -47,6 +52,8 @@ pub struct ExternalTool {
     pub input_schema: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub annotations: Option<ToolAnnotations>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui: Option<ToolUiMeta>,
 }
 
 /// The boolean hints, and only those: other annotation fields are dropped.
@@ -99,6 +106,9 @@ pub struct HubOptions {
     pub min_poll_interval: Duration,
     pub max_poll_interval: Duration,
     pub default_poll_interval: Duration,
+    /// Advertise the MCP Apps UI extension (`io.modelcontextprotocol/ui`)
+    /// during `initialize` so servers may expose `ui://` tools and resources.
+    pub advertise_ui: bool,
 }
 
 impl Default for HubOptions {
@@ -113,6 +123,7 @@ impl Default for HubOptions {
             min_poll_interval: MIN_POLL_INTERVAL,
             max_poll_interval: MAX_POLL_INTERVAL,
             default_poll_interval: DEFAULT_POLL_INTERVAL,
+            advertise_ui: false,
         }
     }
 }
@@ -135,6 +146,7 @@ pub struct Connection {
     intentional_close: AtomicBool,
     identity_generation: u64,
     supports_events: bool,
+    supports_ui: bool,
     events_list_unavailable: AtomicBool,
     polling: AtomicBool,
     poll_stop: watch::Sender<bool>,
@@ -151,6 +163,10 @@ impl Connection {
 
     pub fn supports_events(&self) -> bool {
         self.supports_events
+    }
+
+    pub fn supports_ui(&self) -> bool {
+        self.supports_ui
     }
 
     fn touch(&self) {
@@ -219,14 +235,20 @@ struct HubHandler {
     server_id: String,
     generation: u64,
     advertise_events: bool,
+    advertise_ui: bool,
 }
 
 impl ClientHandler for HubHandler {
     fn get_info(&self) -> ClientConfig {
         let mut capabilities = ClientCapabilities::default();
-        if self.advertise_events {
+        if self.advertise_events || self.advertise_ui {
             let mut extensions = ExtensionCapabilities::new();
-            extensions.insert(EVENTS_EXTENSION_ID.to_owned(), JsonObject::new());
+            if self.advertise_events {
+                extensions.insert(EVENTS_EXTENSION_ID.to_owned(), JsonObject::new());
+            }
+            if self.advertise_ui {
+                extensions.insert(UI_EXTENSION_ID.to_owned(), client_extension_capability());
+            }
             capabilities.extensions = Some(extensions);
         }
         ClientConfig::new(capabilities, Implementation::new("patterm-hub", "0.1.0"))
@@ -366,6 +388,20 @@ impl Hub {
         tool_name: &str,
         arguments: JsonObject,
     ) -> Result<CallResult, Error> {
+        let (normalised, _) = self
+            .dispatch_call_with_raw(connection, tool_name, arguments)
+            .await?;
+        Ok(normalised)
+    }
+
+    /// Runs a tool on a prepared connection and returns both the normalised
+    /// code-mode value and the raw MCP `CallToolResult` (needed for MCP Apps).
+    pub async fn dispatch_call_with_raw(
+        &self,
+        connection: &Arc<Connection>,
+        tool_name: &str,
+        arguments: JsonObject,
+    ) -> Result<(CallResult, RawCallResult), Error> {
         let name = &connection.server.name;
         if connection.closed.load(Ordering::SeqCst) {
             return Err(Error::Request(format!(
@@ -377,7 +413,11 @@ impl Hub {
         connection.touch();
         let params = CallToolRequestParams::new(tool_name.to_owned()).with_arguments(arguments);
         match connection.peer.call_tool(params).await {
-            Ok(result) => normalise_result(result, name, tool_name),
+            Ok(result) => {
+                let raw = RawCallResult::from_rmcp(&result);
+                let normalised = normalise_result(result, name, tool_name)?;
+                Ok((normalised, raw))
+            }
             Err(error) => {
                 if connection.closed.load(Ordering::SeqCst) || transport_closed(&error) {
                     close(&self.inner, &connection.server.id, connection);
@@ -385,6 +425,75 @@ impl Hub {
                 Err(Error::Request(error.to_string()))
             }
         }
+    }
+
+    /// Runs a tool on a prepared connection and returns the raw MCP
+    /// `CallToolResult` without collapsing `isError: true` into `Err`, so an
+    /// MCP App view receives tool errors in spec format.
+    pub async fn dispatch_call_raw(
+        &self,
+        connection: &Arc<Connection>,
+        tool_name: &str,
+        arguments: JsonObject,
+    ) -> Result<RawCallResult, Error> {
+        let name = &connection.server.name;
+        if connection.closed.load(Ordering::SeqCst) {
+            return Err(Error::Request(format!(
+                "{name} disconnected before {tool_name} could run"
+            )));
+        }
+        connection.active.fetch_add(1, Ordering::SeqCst);
+        let _active = ActiveCall(connection);
+        connection.touch();
+        let params = CallToolRequestParams::new(tool_name.to_owned()).with_arguments(arguments);
+        match connection.peer.call_tool(params).await {
+            Ok(result) => Ok(RawCallResult::from_rmcp(&result)),
+            Err(error) => {
+                if connection.closed.load(Ordering::SeqCst) || transport_closed(&error) {
+                    close(&self.inner, &connection.server.id, connection);
+                }
+                Err(Error::Request(error.to_string()))
+            }
+        }
+    }
+
+    /// Reads an MCP resource (`resources/read`) from a server.
+    pub async fn read_resource(
+        &self,
+        server_id: &str,
+        uri: &str,
+    ) -> Result<Vec<ResourceContents>, Error> {
+        let connection = self.client(server_id).await?;
+        let name = &connection.server.name;
+        if connection.closed.load(Ordering::SeqCst) {
+            return Err(Error::Request(format!(
+                "{name} disconnected before reading {uri}"
+            )));
+        }
+        connection.active.fetch_add(1, Ordering::SeqCst);
+        let _active = ActiveCall(&connection);
+        connection.touch();
+        let request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
+            ReadResourceRequestParams::new(uri.to_owned()),
+        ));
+        match connection.peer.send_request(request).await {
+            Ok(ServerResult::ReadResourceResult(result)) => Ok(result.contents),
+            Ok(_) => Err(Error::Request(format!(
+                "{name} sent an unexpected resource response"
+            ))),
+            Err(error) => {
+                if connection.closed.load(Ordering::SeqCst) || transport_closed(&error) {
+                    close(&self.inner, server_id, &connection);
+                }
+                Err(Error::Request(error.to_string()))
+            }
+        }
+    }
+
+    /// Reads and validates an MCP App `ui://` resource (`text/html;profile=mcp-app`).
+    pub async fn read_ui_resource(&self, server_id: &str, uri: &str) -> Result<UiResource, Error> {
+        let contents = self.read_resource(server_id, uri).await?;
+        parse_ui_resource(uri, &contents)
     }
 
     pub async fn call_tool(
@@ -479,11 +588,13 @@ impl Hub {
         let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst);
         let identity_generation = self.inner.tokens.identity_generation(server_id);
         let advertise_events = self.inner.events_enabled();
+        let advertise_ui = self.inner.options.advertise_ui;
         let handler = HubHandler {
             hub: Arc::downgrade(&self.inner),
             server_id: server_id.to_owned(),
             generation,
             advertise_events,
+            advertise_ui,
         };
         let service = connect(
             &server,
@@ -494,6 +605,7 @@ impl Hub {
         .await?;
         let supports_events =
             advertise_events && server_supports_events(service.peer().peer_info().as_deref());
+        let supports_ui = advertise_ui && server_supports_ui(service.peer().peer_info().as_deref());
         let (poll_stop, poll_rx) = watch::channel(false);
         let entry = Arc::new(Connection {
             generation,
@@ -508,6 +620,7 @@ impl Hub {
             intentional_close: AtomicBool::new(false),
             identity_generation,
             supports_events,
+            supports_ui,
             events_list_unavailable: AtomicBool::new(false),
             polling: AtomicBool::new(false),
             poll_stop,
@@ -989,6 +1102,7 @@ fn external_tool(tool: &McpTool) -> ExternalTool {
         description: tool.description.as_deref().unwrap_or_default().to_owned(),
         input_schema,
         annotations,
+        ui: ToolUiMeta::from_meta(tool.meta.as_ref()),
     }
 }
 

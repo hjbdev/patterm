@@ -446,13 +446,20 @@ pub struct FigureCreate {
     pub sha256: Option<String>,
 }
 
+/// What kind of figure a code-mode `execute` result recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FigureKind {
+    Native,
+    McpApp,
+    LegacyHtml,
+}
+
 /// A figure rendered by code-mode `execute`, addressed by its stored hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FigureStoredRef {
     pub id: String,
     pub sha256: String,
-    /// True for a native `figure_render` entry, false for legacy HTML.
-    pub native: bool,
+    pub kind: FigureKind,
 }
 
 #[derive(Clone, Debug)]

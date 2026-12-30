@@ -331,9 +331,52 @@ pub fn render_grouped(
             el.pb(em(if footed { ROW_PB_FOOTED } else { ROW_PB_BARE }))
         }
     };
+    // Collect figure IDs explicitly placed in assistant reply text so MCP Apps
+    // produced by external tool calls are rendered automatically once without
+    // duplicating explicitly placed `[patterm_figure:id]` tokens.
+    let mut placed_figures: HashSet<String> = HashSet::new();
+    for item in items {
+        if item.row.role == Role::Assistant && item.row.text.contains("[patterm_figure:") {
+            for part in crate::views::figures::split_figure_tokens(&item.row.text) {
+                if let crate::views::figures::ReplyFigurePart::Figure { id } = part {
+                    placed_figures.insert(id);
+                }
+            }
+        }
+    }
+    let mut shown_auto_apps: HashSet<String> = HashSet::new();
+    let push_auto_apps = |rows: &[&ChatRow], out: &mut Vec<El>, shown: &mut HashSet<String>| {
+        let Some(state) = ctx.hooks.media.map(|(state, _)| state) else {
+            return;
+        };
+        if ctx.hooks.bot_bubbles {
+            return;
+        }
+        for row in rows {
+            for entry in &row.execute_figures {
+                if entry.kind != crate::state::types::FigureKind::McpApp {
+                    continue;
+                }
+                if placed_figures.contains(&entry.id) || !shown.insert(entry.id.clone()) {
+                    continue;
+                }
+                let card = crate::views::figures::mcp_app_auto_card(
+                    state,
+                    &entry.sha256,
+                    &entry.id,
+                    ctx.hooks.key_prefix,
+                    ctx.expanded,
+                    ctx.hooks.on_toggle_expand,
+                );
+                out.push(rhythm(prose(card, &ctx), false));
+            }
+        }
+    };
+
     let mut out = Vec::new();
     let mut group: Vec<&Node<'_, '_>> = Vec::new();
-    let flush = |group: &mut Vec<&Node<'_, '_>>, out: &mut Vec<El>| {
+    let flush = |group: &mut Vec<&Node<'_, '_>>, out: &mut Vec<El>, shown: &mut HashSet<String>| {
+        let group_rows: Vec<&ChatRow> = group.iter().map(|n| n.item.row).collect();
         match group.as_slice() {
             [] => {}
             // Keyed as the group it becomes once a tool follows it.
@@ -342,7 +385,10 @@ pub fn render_grouped(
                 let thought = render_thought(only.item.row, &ctx).key(key);
                 out.push(rhythm(prose(thought, &ctx), false));
             }
-            _ => out.push(rhythm(render_tool_group(group, &ctx), false)),
+            _ => {
+                out.push(rhythm(render_tool_group(group, &ctx), false));
+                push_auto_apps(&group_rows, out, shown);
+            }
         }
         group.clear();
     };
@@ -361,7 +407,7 @@ pub fn render_grouped(
                     group.push(node);
                     continue;
                 }
-                flush(&mut group, &mut out);
+                flush(&mut group, &mut out, &mut shown_auto_apps);
                 let row = render_top_row(node, &ctx);
                 // Replies and tool calls keep their own text to the prose column so their
                 // tables and images can use the breakout column.
@@ -371,17 +417,18 @@ pub fn render_grouped(
                     prose(row, &ctx)
                 };
                 out.push(rhythm(row, has_footer(node.item, ctx.hooks.agent_messages)));
+                push_auto_apps(&[m], &mut out, &mut shown_auto_apps);
             }
             TopEntry::Fallback { key, label, nodes } => {
                 if nodes.iter().all(|n| hidden(n.item.row, ctx.hooks.agent_messages)) {
                     continue;
                 }
-                flush(&mut group, &mut out);
+                flush(&mut group, &mut out, &mut shown_auto_apps);
                 let detail = render_fallback(key, label, nodes, &ctx);
                 out.push(rhythm(prose(detail, &ctx), false));
             }
             TopEntry::OrphanLink { entry, anchor } => {
-                flush(&mut group, &mut out);
+                flush(&mut group, &mut out, &mut shown_auto_apps);
                 let task = ctx.native.entry(*entry);
                 let key = format!("{}native-link-{}", ctx.hooks.key_prefix, anchor);
                 if let Some(link) = render_native_link(task, key, &ctx) {
@@ -390,7 +437,7 @@ pub fn render_grouped(
             }
         }
     }
-    flush(&mut group, &mut out);
+    flush(&mut group, &mut out, &mut shown_auto_apps);
     out
 }
 

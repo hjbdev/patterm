@@ -12,6 +12,7 @@
 //!
 //! The server owns SQLite; this crate owns OAuth policy and the wire.
 
+pub mod apps;
 pub mod config;
 pub mod connect;
 pub mod credentials;
@@ -21,6 +22,11 @@ pub mod hub;
 pub mod oauth;
 pub mod tokens;
 mod wire;
+
+pub use apps::{
+    APP_MIME_TYPE, APP_PROTOCOL_VERSION, MAX_APP_RESOURCE_BYTES, MAX_UI_HTML_BYTES, RawCallResult,
+    ResourceCsp, ResourcePermissions, ResourceUiMeta, ToolUiMeta, UI_EXTENSION_ID, UiResource,
+};
 
 pub use config::{Auth, Delivery, ServerConfig, ServerSource, Transport};
 pub use connect::{CONNECT_TIMEOUT, ConnectOptions, RESPONSE_CAP, connect, probe};

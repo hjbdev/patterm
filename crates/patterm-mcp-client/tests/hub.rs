@@ -13,8 +13,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse as _, Response};
 use patterm_mcp_client::hub::normalise;
 use patterm_mcp_client::{
-    Auth, ConnectOptions, Delivery, EVENTS_EXTENSION_ID, ExternalEvent, Hub, HubOptions,
-    ISSUE_MENTIONED_EVENT, ServerConfig, Tokens, TokensOptions, Transport, probe,
+    APP_MIME_TYPE, Auth, ConnectOptions, Delivery, EVENTS_EXTENSION_ID, ExternalEvent, Hub,
+    HubOptions, ISSUE_MENTIONED_EVENT, ServerConfig, Tokens, TokensOptions, Transport,
+    UI_EXTENSION_ID, probe,
 };
 use serde_json::{Map, json};
 use support::*;
@@ -881,5 +882,94 @@ async fn transient_oauth_refresh_error_preserves_event_cursor_and_events_list_re
     .unwrap();
 
     assert_eq!(received.lock().unwrap()[0].event_id, "evt-during-5xx");
+    hub.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_extension_negotiates_parses_tool_meta_and_reads_ui_resources() {
+    let mock = Mock::start(Config {
+        ui_extension: true,
+        ..Config::default()
+    })
+    .await;
+    let clock = TestClock::new();
+    let store = Arc::new(MemoryStore::default());
+    store.put(mock.ts_row(clock.now()));
+    let servers = servers(oauth_server(&mock, None));
+    let tokens = Tokens::with_options(
+        store,
+        servers.clone(),
+        TokensOptions {
+            on_changed: None,
+            clock: Some(clock.clock()),
+        },
+    );
+    let hub = Hub::new(
+        servers,
+        tokens,
+        HubOptions {
+            advertise_ui: true,
+            ..HubOptions::default()
+        },
+    );
+
+    let tools = hub.list_tools(SERVER_ID, false).await.unwrap();
+    mock.with(|state| {
+        assert_eq!(
+            state.evidence.initialize_capabilities[0]["extensions"][UI_EXTENSION_ID],
+            json!({ "mimeTypes": [APP_MIME_TYPE] })
+        );
+    });
+
+    let dashboard = tools.iter().find(|t| t.name == "dashboard").unwrap();
+    let dash_ui = dashboard.ui.as_ref().expect("dashboard ui meta");
+    assert_eq!(dash_ui.resource_uri(), Some("ui://mock/dashboard"));
+    assert!(dash_ui.visible_to_model());
+    assert!(dash_ui.visible_to_app());
+
+    let app_only = tools.iter().find(|t| t.name == "refresh_row").unwrap();
+    let app_only_ui = app_only.ui.as_ref().expect("app-only ui meta");
+    assert!(!app_only_ui.visible_to_model());
+    assert!(app_only_ui.visible_to_app());
+
+    let legacy = tools.iter().find(|t| t.name == "legacy_widget").unwrap();
+    assert_eq!(
+        legacy.ui.as_ref().and_then(|ui| ui.resource_uri()),
+        Some("ui://mock/legacy")
+    );
+
+    let resource = hub
+        .read_ui_resource(SERVER_ID, "ui://mock/dashboard")
+        .await
+        .unwrap();
+    assert_eq!(resource.mime_type, APP_MIME_TYPE);
+    assert!(resource.html.contains("<h1>Dashboard</h1>"));
+    assert_eq!(
+        resource.meta.csp.connect_domains,
+        vec!["https://api.example.com"]
+    );
+    assert_eq!(
+        resource.meta.csp.resource_domains,
+        vec!["https://cdn.example.com"]
+    );
+    assert!(resource.meta.permissions.clipboard_write);
+    assert_eq!(resource.meta.prefers_border, Some(true));
+
+    assert!(
+        hub.read_ui_resource(SERVER_ID, "ui://mock/bad-mime")
+            .await
+            .is_err(),
+        "plain text/html without profile=mcp-app must be rejected"
+    );
+
+    let prepared = hub.prepare_call(SERVER_ID, "dashboard").await.unwrap();
+    assert!(prepared.connection.supports_ui());
+    let (normalised, raw) = hub
+        .dispatch_call_with_raw(&prepared.connection, "dashboard", Map::new())
+        .await
+        .unwrap();
+    assert_eq!(normalised.value, json!({ "ok": true }));
+    assert!(!raw.is_error);
+    assert!(!raw.content.is_empty());
     hub.dispose();
 }

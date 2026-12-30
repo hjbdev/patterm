@@ -5,6 +5,7 @@
 //! older version still reads them.
 
 pub mod images;
+pub mod mcp_apps;
 pub mod native;
 pub mod native_templates;
 pub mod templates;

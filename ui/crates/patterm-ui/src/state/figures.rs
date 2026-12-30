@@ -8,21 +8,30 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use patterm_protocol::figures::{NativeFigurePage, NativeTemplatePage, StoredNativeFigure};
+use patterm_protocol::figures::{
+    NativeFigurePage, NativeTemplatePage, StoredMcpAppFigure, StoredNativeFigure,
+};
 use serde_json::Value;
 
 use super::hosts::on_host;
-use super::types::{ChatRow, FigureCreate, FigureSource};
-use super::{AppState, ConnState, url_encode_component};
+use super::types::{ChatRow, FigureCreate, FigureKind, FigureSource};
+use super::{AppState, ConnState, Tab, url_encode_component};
 use crate::figure::{FigureAnswerRequest, NativeFigureHost, valid_figure_id};
+use crate::mcp_app_web::{self, WebAppSlot};
 use crate::net::NetCommand;
 
 const MAX_INSTANCES: usize = 96;
+const DEFAULT_MCP_APP_HEIGHT: f32 = 320.0;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const MIN_MCP_APP_HEIGHT: f32 = 120.0;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const MAX_MCP_APP_HEIGHT: f32 = 1200.0;
 
 #[derive(Clone, Debug)]
 pub(crate) enum FigureDef {
     Inline(FigureCreate),
     Stored { sha256: String },
+    McpApp { sha256: String },
 }
 
 /// What a transcript card renders for one figure reference.
@@ -30,6 +39,13 @@ pub(crate) enum FigureCardData {
     Loading,
     Error(String),
     Ready(Rc<NativeFigureHost>),
+}
+
+/// What a transcript card renders for one MCP App figure reference.
+pub(crate) enum McpAppCardData {
+    Loading,
+    Error(String),
+    Ready(Rc<StoredMcpAppFigure>),
 }
 
 #[derive(Clone)]
@@ -42,6 +58,7 @@ enum Fetch<T> {
 enum Pending {
     Template(String),
     Stored(String),
+    McpApp(String),
 }
 
 /// The session, agent process, and host a staged answer belongs to.
@@ -69,6 +86,24 @@ pub(crate) struct FigureAnswerConfirmation {
     pub text: String,
 }
 
+/// A sandboxed MCP App's `ui/message` request held for explicit host
+/// confirmation before it can be sent as an ordinary user prompt.
+struct StagedMcpAppMessage {
+    token: u64,
+    web_token: Option<u32>,
+    slot_key: String,
+    text: String,
+    identity: FigureIdentity,
+}
+
+#[derive(Clone)]
+struct McpAppSlotState {
+    sha256: String,
+    host: Option<String>,
+    rect: [f32; 4],
+    figure: Rc<StoredMcpAppFigure>,
+}
+
 #[derive(Default)]
 struct FiguresInner {
     epoch: u64,
@@ -77,8 +112,14 @@ struct FiguresInner {
     pending: HashMap<String, Pending>,
     templates: HashMap<String, Fetch<NativeTemplatePage>>,
     stored: HashMap<String, Fetch<StoredNativeFigure>>,
+    stored_mcp_apps: HashMap<String, Fetch<Rc<StoredMcpAppFigure>>>,
     instances: VecDeque<(String, Rc<NativeFigureHost>)>,
     staged: Option<StagedFigureAnswer>,
+    staged_app_message: Option<StagedMcpAppMessage>,
+    mcp_app_heights: HashMap<String, f32>,
+    mcp_app_fullscreen: Option<String>,
+    mcp_app_viewport: Option<[f32; 4]>,
+    mcp_app_slots: HashMap<String, McpAppSlotState>,
 }
 
 impl FiguresInner {
@@ -131,8 +172,20 @@ impl NativeFiguresState {
         inner.pending.clear();
         inner.templates.clear();
         inner.stored.clear();
+        inner.stored_mcp_apps.clear();
         inner.instances.clear();
         inner.staged = None;
+        if let Some(staged) = inner.staged_app_message.take()
+            && let Some(web_token) = staged.web_token
+        {
+            mcp_app_web::resolve_message(web_token, false);
+        }
+        inner.mcp_app_heights.clear();
+        inner.mcp_app_fullscreen = None;
+        inner.mcp_app_viewport = None;
+        inner.mcp_app_slots.clear();
+        drop(inner);
+        mcp_app_web::clear();
     }
 }
 
@@ -179,6 +232,11 @@ fn template_page_path(host: Option<&str>, name: &str, version: u32) -> String {
 fn stored_figure_path(host: Option<&str>, sha256: &str) -> String {
     let local = local_hash(sha256);
     on_host(&format!("/api/native-figures/{local}"), host)
+}
+
+fn stored_mcp_app_path(host: Option<&str>, sha256: &str) -> String {
+    let local = local_hash(sha256);
+    on_host(&format!("/api/mcp-apps/{local}"), host)
 }
 
 pub(crate) fn answer_text(request: &FigureAnswerRequest) -> String {
@@ -382,14 +440,14 @@ impl AppState {
                 row.html_figure_id.as_deref().into_iter().chain(
                     row.execute_figures
                         .iter()
-                        .filter(|entry| !entry.native)
+                        .filter(|entry| entry.kind == FigureKind::LegacyHtml)
                         .map(|entry| entry.id.as_str()),
                 )
             })
     }
 
-    /// Every native figure defined in this transcript by id, latest row
-    /// winning (an inline `figure_render` or a code-mode stored hash).
+    /// Every figure (native Rune or MCP App) defined in this transcript by id,
+    /// latest row winning.
     pub(crate) fn figure_registry(&self) -> HashMap<String, FigureDef> {
         let mut out = HashMap::new();
         for row in self.conversation.older.rows.iter().chain(self.messages.iter()) {
@@ -400,19 +458,311 @@ impl AppState {
                 out.insert(create.id.clone(), FigureDef::Inline(create.clone()));
             }
             for stored in &row.execute_figures {
-                if stored.native {
-                    out.insert(
-                        stored.id.clone(),
-                        FigureDef::Stored {
-                            sha256: stored.sha256.clone(),
-                        },
-                    );
-                } else {
-                    out.remove(&stored.id);
+                match stored.kind {
+                    FigureKind::Native => {
+                        out.insert(
+                            stored.id.clone(),
+                            FigureDef::Stored {
+                                sha256: stored.sha256.clone(),
+                            },
+                        );
+                    }
+                    FigureKind::McpApp => {
+                        out.insert(
+                            stored.id.clone(),
+                            FigureDef::McpApp {
+                                sha256: stored.sha256.clone(),
+                            },
+                        );
+                    }
+                    FigureKind::LegacyHtml => {
+                        out.remove(&stored.id);
+                    }
                 }
             }
         }
         out
+    }
+
+    fn ensure_mcp_app(&self, host: Option<&str>, sha256: &str) -> Resource<Rc<StoredMcpAppFigure>> {
+        let local = local_hash(sha256);
+        if !stored_hash(local) {
+            return Resource::Error;
+        }
+        let key = format!("{}:{local}", host.unwrap_or(""));
+        let mut command = None;
+        let state = {
+            let mut inner = self.figures.inner.borrow_mut();
+            match inner.stored_mcp_apps.get(&key) {
+                Some(Fetch::Ready(app)) => Resource::Ready(app.clone()),
+                Some(Fetch::Failed) => Resource::Error,
+                Some(Fetch::Loading) => Resource::Loading,
+                None => {
+                    if self.conn == ConnState::Live && self.net.is_some() {
+                        inner.stored_mcp_apps.insert(key.clone(), Fetch::Loading);
+                        let id = inner.request_id();
+                        inner.pending.insert(id.clone(), Pending::McpApp(key.clone()));
+                        let path = stored_mcp_app_path(host, sha256);
+                        command = Some(NetCommand::HttpGet { id, path });
+                        Resource::Loading
+                    } else {
+                        inner.stored_mcp_apps.insert(key, Fetch::Failed);
+                        Resource::Error
+                    }
+                }
+            }
+        };
+        if let Some(command) = command
+            && let Some(net) = &self.net
+        {
+            net.send(command);
+        }
+        state
+    }
+
+    /// Resolves one MCP App figure hash to loading, error, or its stored payload.
+    pub(crate) fn mcp_app_card(&self, sha256: &str) -> McpAppCardData {
+        let host = self.conversation_figure_host();
+        match self.ensure_mcp_app(host.as_deref(), sha256) {
+            Resource::Loading => McpAppCardData::Loading,
+            Resource::Error => {
+                McpAppCardData::Error("This MCP App is not saved on this host.".into())
+            }
+            Resource::Ready(figure) => McpAppCardData::Ready(figure),
+        }
+    }
+
+    /// Full standalone URL (`/mcp-apps/{sha256}`) for opening an MCP App in a
+    /// browser tab or from the native desktop/Android client.
+    pub(crate) fn mcp_app_open_url(&self, sha256: &str) -> String {
+        let local = local_hash(sha256);
+        let host = self.conversation_figure_host();
+        let path = on_host(&format!("/mcp-apps/{local}"), host.as_deref());
+        let base = self.server_url.trim_end_matches('/');
+        if base.is_empty() {
+            path
+        } else {
+            format!("{base}{path}")
+        }
+    }
+
+    pub(crate) fn mcp_app_height(&self, slot_key: &str) -> f32 {
+        self.figures
+            .inner
+            .borrow()
+            .mcp_app_heights
+            .get(slot_key)
+            .copied()
+            .unwrap_or(DEFAULT_MCP_APP_HEIGHT)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn mcp_app_set_height(&mut self, slot_key: &str, height: f32) {
+        if !height.is_finite() {
+            return;
+        }
+        let clamped = height.clamp(MIN_MCP_APP_HEIGHT, MAX_MCP_APP_HEIGHT);
+        self.figures
+            .inner
+            .borrow_mut()
+            .mcp_app_heights
+            .insert(slot_key.to_owned(), clamped);
+    }
+
+    pub(crate) fn mcp_app_is_fullscreen(&self, slot_key: &str) -> bool {
+        self.figures.inner.borrow().mcp_app_fullscreen.as_deref() == Some(slot_key)
+    }
+
+    pub(crate) fn mcp_app_set_fullscreen(&mut self, slot_key: &str, fullscreen: bool) {
+        {
+            let mut inner = self.figures.inner.borrow_mut();
+            if fullscreen {
+                inner.mcp_app_fullscreen = Some(slot_key.to_owned());
+            } else if inner.mcp_app_fullscreen.as_deref() == Some(slot_key) {
+                inner.mcp_app_fullscreen = None;
+            }
+        }
+        self.mcp_app_sync_web_overlays();
+    }
+
+    pub(crate) fn mcp_app_close_fullscreen(&mut self) -> bool {
+        let closed = self.figures.inner.borrow_mut().mcp_app_fullscreen.take().is_some();
+        if closed {
+            self.mcp_app_sync_web_overlays();
+        }
+        closed
+    }
+
+    pub(crate) fn mcp_app_set_viewport(&mut self, rect: [f32; 4]) {
+        self.figures.inner.borrow_mut().mcp_app_viewport = Some(rect);
+        self.mcp_app_sync_web_overlays();
+    }
+
+    pub(crate) fn mcp_app_register_slot(
+        &mut self,
+        slot_key: String,
+        figure: Rc<StoredMcpAppFigure>,
+        rect: [f32; 4],
+    ) {
+        let host = self.conversation_figure_host();
+        {
+            let mut inner = self.figures.inner.borrow_mut();
+            inner.mcp_app_slots.insert(
+                slot_key,
+                McpAppSlotState {
+                    sha256: figure.sha256.clone(),
+                    host,
+                    rect,
+                    figure,
+                },
+            );
+        }
+        self.mcp_app_sync_web_overlays();
+    }
+
+    /// Stages a sandboxed MCP App's `ui/message` for explicit host-rendered
+    /// user confirmation (never sends without an explicit user click).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn mcp_app_stage_message(
+        &mut self,
+        slot_key: &str,
+        text: String,
+        web_token: Option<u32>,
+    ) -> bool {
+        let trimmed = text.trim();
+        if !self.figures_can_answer() || trimmed.is_empty() {
+            return false;
+        }
+        let Some(identity) = self.figures_identity() else {
+            return false;
+        };
+        let mut inner = self.figures.inner.borrow_mut();
+        if inner.staged_app_message.is_some() {
+            return false;
+        }
+        inner.next_stage = inner.next_stage.wrapping_add(1);
+        inner.staged_app_message = Some(StagedMcpAppMessage {
+            token: inner.next_stage,
+            web_token,
+            slot_key: slot_key.to_owned(),
+            text: trimmed.to_owned(),
+            identity,
+        });
+        true
+    }
+
+    pub(crate) fn mcp_app_message_confirmation(
+        &self,
+        slot_key: &str,
+    ) -> Option<FigureAnswerConfirmation> {
+        if !self.figures_can_answer() {
+            return None;
+        }
+        let identity = self.figures_identity()?;
+        let inner = self.figures.inner.borrow();
+        let staged = inner.staged_app_message.as_ref()?;
+        if staged.slot_key != slot_key || staged.identity != identity {
+            return None;
+        }
+        Some(FigureAnswerConfirmation {
+            token: staged.token,
+            text: staged.text.clone(),
+        })
+    }
+
+    pub(crate) fn mcp_app_confirm_message(&mut self, token: u64) -> bool {
+        let matches = self
+            .figures
+            .inner
+            .borrow()
+            .staged_app_message
+            .as_ref()
+            .is_some_and(|staged| staged.token == token);
+        if !matches {
+            return false;
+        }
+        let Some(staged) = self.figures.inner.borrow_mut().staged_app_message.take() else {
+            return false;
+        };
+        if !self.figures_can_answer() || self.figures_identity().as_ref() != Some(&staged.identity)
+        {
+            if let Some(web_token) = staged.web_token {
+                mcp_app_web::resolve_message(web_token, false);
+            }
+            return false;
+        }
+        let sent = self.send_figure_answer_prompt(&staged.text);
+        if let Some(web_token) = staged.web_token {
+            mcp_app_web::resolve_message(web_token, sent);
+        }
+        sent
+    }
+
+    pub(crate) fn mcp_app_cancel_message(&mut self, token: u64) -> bool {
+        let matches = self
+            .figures
+            .inner
+            .borrow()
+            .staged_app_message
+            .as_ref()
+            .is_some_and(|staged| staged.token == token);
+        if !matches {
+            return false;
+        }
+        let Some(staged) = self.figures.inner.borrow_mut().staged_app_message.take() else {
+            return false;
+        };
+        if let Some(web_token) = staged.web_token {
+            mcp_app_web::resolve_message(web_token, false);
+        }
+        true
+    }
+
+    fn mcp_apps_visible_for_web(&self) -> bool {
+        self.tab == Tab::Conversation
+            && !self.has_blocking_modal()
+            && !self.nav.palette.open
+            && self.nav.popover.is_none()
+            && !self.project_menu_open
+            && !self.nav.agent_menu_open
+            && !self.shell.notification_tray_open
+            && !self.shell.bot_picker_open
+            && !self.context.mobile_sheet_open
+            && self.gallery.selected.is_none()
+    }
+
+    fn mcp_app_sync_web_overlays(&self) {
+        let visible = self.mcp_apps_visible_for_web();
+        let active_shas: std::collections::HashSet<&str> = self
+            .messages
+            .iter()
+            .flat_map(|row| row.execute_figures.iter())
+            .filter(|stored| stored.kind == FigureKind::McpApp)
+            .map(|stored| local_hash(&stored.sha256))
+            .collect();
+        let (viewport, slots) = {
+            let mut inner = self.figures.inner.borrow_mut();
+            let fullscreen_key = inner.mcp_app_fullscreen.clone();
+            inner.mcp_app_slots.retain(|key, slot| {
+                let source_open = self.expanded_rows.contains(&format!("{key}:source"));
+                fullscreen_key.as_deref() == Some(key.as_str())
+                    || (!source_open && active_shas.contains(local_hash(&slot.sha256)))
+            });
+            let slots: Vec<WebAppSlot> = inner
+                .mcp_app_slots
+                .iter()
+                .map(|(key, slot)| WebAppSlot {
+                    key: key.clone(),
+                    sha256: slot.sha256.clone(),
+                    host: slot.host.clone(),
+                    rect: slot.rect,
+                    fullscreen: fullscreen_key.as_deref() == Some(key.as_str()),
+                    figure: (*slot.figure).clone(),
+                })
+                .collect();
+            (inner.mcp_app_viewport, slots)
+        };
+        mcp_app_web::sync(visible, viewport, &slots);
     }
 
     fn ensure_template(&self, host: Option<&str>, name: &str, version: u32) -> Resource<String> {
@@ -643,6 +993,9 @@ impl AppState {
                 }
                 Resource::Ready(stored) => self.stored_figure(host, stored),
             },
+            FigureDef::McpApp { .. } => {
+                FigureCardData::Error("Use mcp_app_card for MCP App figures.".into())
+            }
         }
     }
 
@@ -684,6 +1037,20 @@ impl AppState {
                 };
                 inner.stored.insert(key, state);
             }
+            Pending::McpApp(key) => {
+                let state = if ok {
+                    match result
+                        .and_then(|value| serde_json::from_value::<StoredMcpAppFigure>(value).ok())
+                    {
+                        Some(app) => Fetch::Ready(Rc::new(app)),
+                        None => Fetch::Failed,
+                    }
+                } else {
+                    let _ = error;
+                    Fetch::Failed
+                };
+                inner.stored_mcp_apps.insert(key, state);
+            }
         }
     }
 
@@ -714,6 +1081,24 @@ impl AppState {
             }
         }
         changed |= self.figures_prune_staged();
+        // Prune stale staged MCP App messages if the session moved on.
+        let keep_app_msg = {
+            let inner = self.figures.inner.borrow();
+            inner.staged_app_message.as_ref().is_none_or(|staged| {
+                self.figures_can_answer()
+                    && self.figures_identity().as_ref() == Some(&staged.identity)
+            })
+        };
+        if !keep_app_msg
+            && let Some(staged) = self.figures.inner.borrow_mut().staged_app_message.take()
+        {
+            if let Some(web_token) = staged.web_token {
+                mcp_app_web::resolve_message(web_token, false);
+            }
+            changed = true;
+        }
+        // Sync visible MCP App DOM iframe overlays on wasm32.
+        self.mcp_app_sync_web_overlays();
         changed
     }
 }
@@ -899,6 +1284,7 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             "ok": true,
             "figures": [
                 { "id": "fig_2", "sha256": "e".repeat(64), "kind": "native" },
+                { "id": "app_1", "sha256": "f".repeat(64), "kind": "mcp_app" },
                 { "id": "html_2", "sha256": "c".repeat(64) }
             ],
         }));
@@ -910,8 +1296,10 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             },
             false,
         );
-        assert_eq!(executed.execute_figures.len(), 2);
-        assert!(executed.execute_figures[0].native);
+        assert_eq!(executed.execute_figures.len(), 3);
+        assert_eq!(executed.execute_figures[0].kind, FigureKind::Native);
+        assert_eq!(executed.execute_figures[1].kind, FigureKind::McpApp);
+        assert_eq!(executed.execute_figures[2].kind, FigureKind::LegacyHtml);
         let mut state = AppState::demo();
         state.messages.push(row);
         state.messages.push(executed);
@@ -937,6 +1325,7 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
         let registry = state.figure_registry();
         assert!(matches!(registry.get("fig_1"), Some(FigureDef::Inline(_))));
         assert!(matches!(registry.get("fig_2"), Some(FigureDef::Stored { .. })));
+        assert!(matches!(registry.get("app_1"), Some(FigureDef::McpApp { .. })));
     }
 
     #[test]
@@ -1110,5 +1499,120 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
         assert!(state.figure_answers().contains_key("share_format"));
         state.conversation.optimistic.insert("answer_row".into(), Some("failed".into()));
         assert!(!state.figure_answers().contains_key("share_format"));
+    }
+
+    #[test]
+    fn mcp_apps_resolve_resize_fullscreen_and_require_message_confirmation() {
+        let mut s = AppState::demo();
+        s.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.server_url = "http://127.0.0.1:8787".into();
+        s.conn = ConnState::Live;
+
+        let hash = "a".repeat(64);
+        assert_eq!(
+            s.mcp_app_open_url(&hash),
+            format!("http://127.0.0.1:8787/mcp-apps/{hash}")
+        );
+        assert!(matches!(s.mcp_app_card(&hash), McpAppCardData::Loading));
+        let request_id = {
+            let inner = s.figures.inner.borrow();
+            inner
+                .pending
+                .iter()
+                .find(|(_, pending)| matches!(pending, Pending::McpApp(_)))
+                .map(|(id, _)| id.clone())
+                .expect("mcp app fetch pending")
+        };
+        s.figures_on_reply(
+            &request_id,
+            true,
+            Some(serde_json::json!({
+                "sha256": hash,
+                "serverId": "srv_1",
+                "serverName": "charts",
+                "toolName": "show_chart",
+                "toolDescription": "Shows a chart",
+                "title": "charts: show_chart",
+                "resourceUri": "ui://charts/revenue",
+                "toolInput": { "range": "7d" },
+                "toolResult": { "content": [{ "type": "text", "text": "Revenue up 12%" }] },
+                "html": "<html><body>Chart</body></html>",
+                "csp": {},
+                "permissions": {},
+                "prefersBorder": true,
+                "createdAt": "2026-12-30T00:00:00Z"
+            })),
+            None,
+        );
+        let ready_fig = match s.mcp_app_card(&hash) {
+            McpAppCardData::Ready(fig) => {
+                assert_eq!(fig.server_name, "charts");
+                assert_eq!(fig.tool_name, "show_chart");
+                fig
+            }
+            _ => panic!("MCP App figure did not become ready"),
+        };
+
+        // Registered web overlay slots must survive idle figures_poll ticks
+        // while the MCP App remains in the conversation, and drop once Source opens.
+        s.messages.push(ChatRow {
+            id: "exec_slot".into(),
+            role: patterm_protocol::conversation::Role::Assistant,
+            kind: patterm_protocol::conversation::MessageKind::Tool,
+            execute_figures: vec![crate::state::types::FigureStoredRef {
+                id: "app_slot".into(),
+                sha256: hash.clone(),
+                kind: FigureKind::McpApp,
+            }],
+            ..ChatRow::default()
+        });
+        s.mcp_app_register_slot("slot_1".into(), ready_fig, [10.0, 20.0, 600.0, 320.0]);
+        let mut tx = rune::Tx::default();
+        for _ in 0..10 {
+            s.figures_poll(0.0, &mut tx);
+        }
+        assert!(
+            s.figures.inner.borrow().mcp_app_slots.contains_key("slot_1"),
+            "idle polls must not evict an active MCP App web overlay slot"
+        );
+        s.expanded_rows.insert("slot_1:source".into());
+        s.figures_poll(0.0, &mut tx);
+        assert!(
+            !s.figures.inner.borrow().mcp_app_slots.contains_key("slot_1"),
+            "opening Source must drop the inline web overlay slot"
+        );
+        s.expanded_rows.remove("slot_1:source");
+
+        // Height clamping and fullscreen toggle.
+        s.mcp_app_set_height("slot_1", 20.0);
+        assert_eq!(s.mcp_app_height("slot_1"), MIN_MCP_APP_HEIGHT);
+        s.mcp_app_set_height("slot_1", 5000.0);
+        assert_eq!(s.mcp_app_height("slot_1"), MAX_MCP_APP_HEIGHT);
+        s.mcp_app_set_fullscreen("slot_1", true);
+        assert!(s.mcp_app_is_fullscreen("slot_1"));
+        assert!(s.mcp_app_close_fullscreen());
+        assert!(!s.mcp_app_is_fullscreen("slot_1"));
+
+        // `ui/message` stages for explicit host confirmation and pins identity.
+        s.conn = ConnState::Demo;
+        assert!(s.mcp_app_stage_message("slot_1", "Apply filter 7d".into(), None));
+        let confirm = s.mcp_app_message_confirmation("slot_1").expect("staged app message");
+        assert_eq!(confirm.text, "Apply filter 7d");
+        assert!(s.mcp_app_cancel_message(confirm.token));
+        assert!(s.mcp_app_message_confirmation("slot_1").is_none());
+
+        assert!(s.mcp_app_stage_message("slot_1", "Apply filter 30d".into(), None));
+        let confirm = s.mcp_app_message_confirmation("slot_1").expect("staged again");
+        assert!(s.mcp_app_confirm_message(confirm.token));
+        let last_user = s
+            .messages
+            .iter()
+            .rev()
+            .find(|row| row.role == patterm_protocol::conversation::Role::User)
+            .map(|row| row.text.clone());
+        assert_eq!(last_user.as_deref(), Some("Apply filter 30d"));
     }
 }

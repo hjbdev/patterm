@@ -13671,3 +13671,479 @@ async fn oauth_http_mcp_events_negotiate_and_deliver_mentions_to_assistant() {
 
     app.external.stop().await;
 }
+
+#[tokio::test]
+async fn mcp_apps_capture_isolation_and_pinned_bridge_work_alongside_native_figures() {
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::{HeaderName, StatusCode, header};
+    use axum::response::{IntoResponse as _, Response};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockAppServer {
+        init_caps: Vec<serde_json::Value>,
+        tool_calls: Vec<(String, serde_json::Value)>,
+        resource_reads: Vec<String>,
+    }
+
+    async fn handle_mock(
+        State(state): State<Arc<Mutex<MockAppServer>>>,
+        body: axum::body::Bytes,
+    ) -> Response {
+        let msg: serde_json::Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+        let id = msg.get("id").cloned();
+        let reply =
+            |result: serde_json::Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        let method = msg["method"].as_str().unwrap_or_default();
+        match method {
+            "initialize" => {
+                let caps = msg["params"]["capabilities"].clone();
+                state.lock().unwrap().init_caps.push(caps);
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (HeaderName::from_static("mcp-session-id"), "app-sess-1"),
+                    ],
+                    reply(json!({
+                        "protocolVersion": "2025-11-25",
+                        "serverInfo": { "name": "charts", "version": "1.0.0" },
+                        "capabilities": {
+                            "tools": {},
+                            "resources": {},
+                            "extensions": {
+                                "io.modelcontextprotocol/ui": {
+                                    "mimeTypes": ["text/html;profile=mcp-app"]
+                                }
+                            }
+                        }
+                    }))
+                    .to_string(),
+                )
+                    .into_response()
+            }
+            m if m.starts_with("notifications/") => StatusCode::ACCEPTED.into_response(),
+            "tools/list" => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                reply(json!({
+                    "tools": [
+                        {
+                            "name": "show_chart",
+                            "description": "Show an interactive revenue chart",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "range": { "type": "string" } }
+                            },
+                            "annotations": { "readOnlyHint": true },
+                            "_meta": {
+                                "ui": {
+                                    "resourceUri": "ui://charts/revenue",
+                                    "visibility": ["model", "app"]
+                                }
+                            }
+                        },
+                        {
+                            "name": "app_refresh",
+                            "description": "App-only live refresh helper",
+                            "inputSchema": { "type": "object" },
+                            "annotations": { "readOnlyHint": true },
+                            "_meta": { "ui": { "visibility": ["app"] } }
+                        },
+                        {
+                            "name": "app_write",
+                            "description": "Write action requiring owner confirmation",
+                            "inputSchema": { "type": "object" },
+                            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+                            "_meta": { "ui": { "visibility": ["app"] } }
+                        },
+                        {
+                            "name": "model_only",
+                            "description": "Model-only tool forbidden from apps",
+                            "inputSchema": { "type": "object" },
+                            "annotations": { "readOnlyHint": true },
+                            "_meta": { "ui": { "visibility": ["model"] } }
+                        }
+                    ]
+                }))
+                .to_string(),
+            )
+                .into_response(),
+            "tools/call" => {
+                let name = msg["params"]["name"].as_str().unwrap_or_default().to_owned();
+                let args = msg["params"]["arguments"].clone();
+                state.lock().unwrap().tool_calls.push((name.clone(), args.clone()));
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    reply(json!({
+                        "content": [{ "type": "text", "text": format!("called {name}") }],
+                        "structuredContent": { "tool": name, "args": args },
+                        "isError": false
+                    }))
+                    .to_string(),
+                )
+                    .into_response()
+            }
+            "resources/read" => {
+                let uri = msg["params"]["uri"].as_str().unwrap_or_default().to_owned();
+                state.lock().unwrap().resource_reads.push(uri.clone());
+                let response = if uri == "ui://charts/revenue" {
+                    reply(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "text/html;profile=mcp-app",
+                            "text": "<!doctype html><html><body><div id='chart'>Revenue</div></body></html>",
+                            "_meta": {
+                                "ui": {
+                                    "csp": {
+                                        "connectDomains": [
+                                            "https://api.charts.example",
+                                            "https://evil.example; script-src *",
+                                            "http://127.0.0.1:8787"
+                                        ],
+                                        "resourceDomains": ["https://cdn.charts.example"]
+                                    },
+                                    "permissions": { "clipboardWrite": {} },
+                                    "prefersBorder": true
+                                }
+                            }
+                        }]
+                    }))
+                } else {
+                    reply(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": "{\"points\":[1,2,3]}"
+                        }]
+                    }))
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    response.to_string(),
+                )
+                    .into_response()
+            }
+            _ => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "unknown" } })
+                    .to_string(),
+            )
+                .into_response(),
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock MCP Apps server");
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mock_state = Arc::new(Mutex::new(MockAppServer::default()));
+    let mock_router = Router::new()
+        .fallback(handle_mock)
+        .with_state(Arc::clone(&mock_state));
+    tokio::spawn(async move { axum::serve(listener, mock_router).await });
+
+    let srv = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-mcp-apps-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    std::fs::create_dir_all(std::path::Path::new(&root).join("alpha")).expect("alpha dir");
+    let app = &srv.app;
+    app.external.start(app).await.expect("start external MCP");
+    run_sql(&app.db, &mcp_fixture(&root))
+        .await
+        .expect("seed fixture");
+    let socket = srv._data.path().join("mcp.sock");
+    let _mcp =
+        patterm_server::mcp::McpSocket::start(&socket, srv.app.0.clone()).expect("MCP socket");
+
+    let saved: serde_json::Value = app
+        .post("/api/mcp-servers")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({
+            "name": "charts",
+            "transport": "http",
+            "url": format!("{base}/mcp"),
+            "headers": {},
+            "auth": "none",
+            "enabled": true,
+            "delivery": "codemode",
+        }))
+        .await
+        .assert_ok()
+        .json();
+    let server_id = saved["id"].as_str().expect("server id").to_owned();
+
+    // 1. `help` advertises `io.modelcontextprotocol/ui`, exposes `show_chart`
+    //    with its `ui.resourceUri`, and hides `visibility: ["app"]`-only tools.
+    let help_list = mcp_request(
+        &socket,
+        &json!({ "tool": "help", "identity": "identity-orch", "args": { "server": "charts" } }),
+    )
+    .await;
+    let listed_names: Vec<&str> = help_list["result"]["tools"]
+        .as_array()
+        .expect("tools list")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(listed_names.contains(&"show_chart"), "{help_list}");
+    assert!(listed_names.contains(&"model_only"), "{help_list}");
+    assert!(
+        !listed_names.contains(&"app_refresh"),
+        "app-only tools must stay hidden from model"
+    );
+    assert!(
+        !listed_names.contains(&"app_write"),
+        "app-only tools must stay hidden from model"
+    );
+
+    let help_detail = mcp_request(
+        &socket,
+        &json!({ "tool": "help", "identity": "identity-orch", "args": { "tool": "charts.show_chart" } }),
+    )
+    .await;
+    assert_eq!(
+        help_detail["result"]["ui"]["resourceUri"],
+        "ui://charts/revenue"
+    );
+
+    {
+        let state = mock_state.lock().unwrap();
+        assert_eq!(
+            state.init_caps[0]["extensions"]["io.modelcontextprotocol/ui"],
+            json!({ "mimeTypes": ["text/html;profile=mcp-app"] })
+        );
+    }
+
+    // 2. Model code cannot call `app_refresh` (`visibility: ["app"]`).
+    let forbidden_exec = mcp_request(
+        &socket,
+        &json!({
+            "tool": "execute",
+            "identity": "identity-orch",
+            "args": { "code": "return await charts.app_refresh({});" }
+        }),
+    )
+    .await;
+    assert_eq!(forbidden_exec["result"]["ok"], false, "{forbidden_exec}");
+
+    // 3. Calling `charts.show_chart` captures an MCP App figure snapshot while
+    //    returning the tool's normal structured value to the model.
+    let exec = mcp_request(
+        &socket,
+        &json!({
+            "tool": "execute",
+            "identity": "identity-orch",
+            "args": { "code": "return await charts.show_chart({ range: '7d' });" }
+        }),
+    )
+    .await;
+    assert_eq!(exec["result"]["ok"], true, "{exec}");
+    assert_eq!(exec["result"]["value"]["tool"], "show_chart");
+    let figures = exec["result"]["figures"]
+        .as_array()
+        .expect("captured figures");
+    assert_eq!(figures.len(), 1, "{exec}");
+    assert_eq!(figures[0]["kind"], "mcp_app");
+    let sha = figures[0]["sha256"].as_str().expect("app sha").to_owned();
+    assert_eq!(sha.len(), 64);
+
+    // 4. Stored MCP App payload is readable via `/api/mcp-apps/{sha256}`.
+    let stored: serde_json::Value = app
+        .get(format!("/api/mcp-apps/{sha}"))
+        .header("host", HOST)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(stored["serverName"], "charts");
+    assert_eq!(stored["toolName"], "show_chart");
+    assert_eq!(stored["resourceUri"], "ui://charts/revenue");
+    assert_eq!(stored["toolInput"], json!({ "range": "7d" }));
+    assert!(stored["html"].as_str().unwrap().contains("Revenue"));
+
+    // 5. Sandbox frame enforces strict HTTP CSP (opaque origin, no
+    //    allow-same-origin, sanitized domains, injection blocked).
+    let frame = app
+        .get(format!("/mcp-app-frame/{sha}"))
+        .header("host", HOST)
+        .await;
+    frame.assert_ok();
+    let csp = frame
+        .header("content-security-policy")
+        .expect("sandbox CSP header");
+    assert!(
+        csp.starts_with("sandbox allow-scripts allow-forms; default-src 'none';"),
+        "{csp}"
+    );
+    assert!(!csp.contains("allow-same-origin"), "{csp}");
+    assert!(
+        csp.contains("connect-src https://api.charts.example;"),
+        "{csp}"
+    );
+    assert!(
+        csp.contains("script-src 'unsafe-inline' https://cdn.charts.example;"),
+        "{csp}"
+    );
+    assert!(
+        !csp.contains("evil.example"),
+        "CSP injection must be dropped: {csp}"
+    );
+    assert!(
+        !csp.contains("127.0.0.1"),
+        "loopback Patterm origin must be dropped: {csp}"
+    );
+    assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
+    assert!(
+        frame
+            .text()
+            .contains("ui/notifications/sandbox-proxy-ready")
+    );
+
+    // Standalone host page and shared ES module serve cleanly.
+    let host_page = app
+        .get(format!("/mcp-apps/{sha}"))
+        .header("host", HOST)
+        .await;
+    host_page.assert_ok();
+    assert!(host_page.text().contains("/mcp-app-host.js"));
+    let host_js = app.get("/mcp-app-host.js").header("host", HOST).await;
+    host_js.assert_ok();
+    assert!(host_js.text().contains("ui/initialize"));
+
+    // 6. Pinned app bridge: app-only read tool runs; model-only tool refused;
+    //    write (`Ask`) tool requires explicit owner confirmation; `Deny` refused.
+    let app_read: serde_json::Value = app
+        .post(format!("/api/mcp-apps/{sha}/tools/call"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "app_refresh", "arguments": { "cursor": 2 }, "confirmed": false }))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(app_read["status"], "ok");
+    assert_eq!(
+        app_read["result"]["structuredContent"]["tool"],
+        "app_refresh"
+    );
+
+    let model_only_refused = app
+        .post(format!("/api/mcp-apps/{sha}/tools/call"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "model_only", "arguments": {}, "confirmed": true }))
+        .await;
+    assert_eq!(model_only_refused.status(), StatusCode::FORBIDDEN);
+
+    let write_ask: serde_json::Value = app
+        .post(format!("/api/mcp-apps/{sha}/tools/call"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "app_write", "arguments": { "v": 1 }, "confirmed": false }))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(write_ask["status"], "confirmation_required");
+    assert_eq!(write_ask["tool_name"], "app_write");
+
+    let write_confirmed: serde_json::Value = app
+        .post(format!("/api/mcp-apps/{sha}/tools/call"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "app_write", "arguments": { "v": 1 }, "confirmed": true }))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(write_confirmed["status"], "ok");
+    assert_eq!(
+        write_confirmed["result"]["structuredContent"]["tool"],
+        "app_write"
+    );
+
+    // Setting policy to `deny` blocks app calls even with `confirmed: true`.
+    app.put(format!("/api/mcp-servers/{server_id}/tools"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "tool_name": "app_write", "policy": "deny" }))
+        .await
+        .assert_ok();
+    let denied = app
+        .post(format!("/api/mcp-apps/{sha}/tools/call"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "app_write", "arguments": {}, "confirmed": true }))
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    // Pinned `resources/read` proxies to the originating server.
+    let res_read: serde_json::Value = app
+        .post(format!("/api/mcp-apps/{sha}/resources/read"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "uri": "data://charts/points" }))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(res_read["contents"][0]["uri"], "data://charts/points");
+
+    // 7. Native Rune figures (`figure_render`) continue working alongside MCP Apps.
+    let native = mcp_request(
+        &socket,
+        &json!({
+            "tool": "figure_render",
+            "identity": "identity-orch",
+            "args": {
+                "id": "native_ok",
+                "title": "Native Companion",
+                "script": "const ui = require(\"@rune/ui\"); module.exports = { render() { return ui.text(\"ok\"); } };"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(native["result"]["ok"], true, "{native}");
+    assert_eq!(native["result"]["ref"], "[patterm_figure:native_ok]");
+
+    // 8. Turning Figures off stops new MCP App captures and blocks live bridge
+    //    calls while keeping already-captured snapshots readable.
+    app.put("/api/settings/figures")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "enabled": false }))
+        .await
+        .assert_ok();
+    let exec_off = mcp_request(
+        &socket,
+        &json!({
+            "tool": "execute",
+            "identity": "identity-orch",
+            "args": { "code": "return await charts.show_chart({ range: '30d' });" }
+        }),
+    )
+    .await;
+    assert_eq!(exec_off["result"]["ok"], true, "{exec_off}");
+    assert!(
+        exec_off["result"].get("figures").is_none(),
+        "no MCP App captured when figures are disabled: {exec_off}"
+    );
+    let blocked_bridge = app
+        .post(format!("/api/mcp-apps/{sha}/tools/call"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "app_refresh", "arguments": {}, "confirmed": false }))
+        .await;
+    assert_eq!(blocked_bridge.status(), StatusCode::FORBIDDEN);
+    app.get(format!("/api/mcp-apps/{sha}"))
+        .header("host", HOST)
+        .await
+        .assert_ok();
+
+    app.external.stop().await;
+}

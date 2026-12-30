@@ -400,6 +400,35 @@ fn strip_host(uri: &mut axum::http::Uri) {
     }
 }
 
+/// Fetches a paired host's stored MCP App CSP so `/mcp-app-frame/{sha256}?host=`
+/// can enforce the app's declared allowlist via HTTP header.
+pub async fn mcp_app_csp(
+    app: &App,
+    host: &str,
+    sha256: &str,
+) -> Option<patterm_protocol::figures::McpAppCsp> {
+    if !crate::figures::is_sha256(sha256) {
+        return None;
+    }
+    let names = names(app).await.ok()?;
+    let (_, host_id) = target(&names, &[], Some(host)).ok()??;
+    let params = json!({
+        "method": "GET",
+        "path": format!("/api/mcp-apps/{sha256}"),
+        "query": {},
+    });
+    let reply = {
+        let _lent = app.in_flight.lend_place();
+        app.peers
+            .request(host_id, "client.api", Some(params), RELAY_TIMEOUT)
+            .await
+    }
+    .ok()?;
+    serde_json::from_value::<patterm_protocol::figures::StoredMcpAppFigure>(reply)
+        .ok()
+        .map(|stored| stored.csp)
+}
+
 /// Why a paired host's process can't be written to while its host is away.
 /// Control here ends with the link, so the gate alone would ask for a takeover
 /// that can't happen.

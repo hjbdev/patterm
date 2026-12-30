@@ -71,6 +71,9 @@ pub struct Config {
     pub next_poll_ms: u64,
     /// Number of initial `events/list` calls that return a transient JSON-RPC error.
     pub fail_events_list_times: usize,
+    /// Advertise `capabilities.extensions["io.modelcontextprotocol/ui"]` and
+    /// expose MCP Apps tools and `ui://` resources.
+    pub ui_extension: bool,
 }
 
 impl Default for Config {
@@ -92,6 +95,7 @@ impl Default for Config {
             events_extension: false,
             next_poll_ms: 15,
             fail_events_list_times: 0,
+            ui_extension: false,
         }
     }
 }
@@ -497,8 +501,19 @@ async fn mcp(mock: &Mock, method: &Method, headers: &HeaderMap, body: &[u8]) -> 
             }
             state.evidence.initialize_capabilities.push(client_caps);
             let mut capabilities = json!({ "tools": { "listChanged": true } });
+            let mut extensions = serde_json::Map::new();
             if state.config.events_extension {
-                capabilities["extensions"] = json!({ "io.modelcontextprotocol/events": {} });
+                extensions.insert("io.modelcontextprotocol/events".into(), json!({}));
+            }
+            if state.config.ui_extension {
+                extensions.insert(
+                    "io.modelcontextprotocol/ui".into(),
+                    json!({ "mimeTypes": ["text/html;profile=mcp-app"] }),
+                );
+                capabilities["resources"] = json!({});
+            }
+            if !extensions.is_empty() {
+                capabilities["extensions"] = Value::Object(extensions);
             }
             let result = reply(json!({
                 "protocolVersion": "2025-11-25",
@@ -618,15 +633,92 @@ async fn mcp(mock: &Mock, method: &Method, headers: &HeaderMap, body: &[u8]) -> 
         method if method.starts_with("notifications/") => StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
             state.evidence.lists += 1;
-            json_response(
-                StatusCode::OK,
-                &reply(json!({ "tools": [{
-                    "name": "echo",
-                    "description": "Echoes",
+            let mut tools = vec![json!({
+                "name": "echo",
+                "description": "Echoes",
+                "inputSchema": { "type": "object" },
+                "annotations": { "readOnlyHint": true, "title": "Echo" },
+            })];
+            if state.config.ui_extension {
+                tools.push(json!({
+                    "name": "dashboard",
+                    "description": "Shows an interactive dashboard",
                     "inputSchema": { "type": "object" },
-                    "annotations": { "readOnlyHint": true, "title": "Echo" },
-                }] })),
-            )
+                    "annotations": { "readOnlyHint": true },
+                    "_meta": {
+                        "ui": {
+                            "resourceUri": "ui://mock/dashboard",
+                            "visibility": ["model", "app"]
+                        }
+                    }
+                }));
+                tools.push(json!({
+                    "name": "refresh_row",
+                    "description": "App-only refresh helper",
+                    "inputSchema": { "type": "object" },
+                    "annotations": { "readOnlyHint": true },
+                    "_meta": {
+                        "ui": {
+                            "visibility": ["app"]
+                        }
+                    }
+                }));
+                tools.push(json!({
+                    "name": "legacy_widget",
+                    "description": "Uses legacy ui/resourceUri",
+                    "inputSchema": { "type": "object" },
+                    "annotations": { "readOnlyHint": true },
+                    "_meta": {
+                        "ui/resourceUri": "ui://mock/legacy"
+                    }
+                }));
+            }
+            json_response(StatusCode::OK, &reply(json!({ "tools": tools })))
+        }
+        "resources/read" => {
+            let uri = message
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if uri == "ui://mock/dashboard" {
+                json_response(
+                    StatusCode::OK,
+                    &reply(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "text/html;profile=mcp-app",
+                            "text": "<!doctype html><html><body><h1>Dashboard</h1></body></html>",
+                            "_meta": {
+                                "ui": {
+                                    "csp": {
+                                        "connectDomains": ["https://api.example.com"],
+                                        "resourceDomains": ["https://cdn.example.com"]
+                                    },
+                                    "permissions": { "clipboardWrite": {} },
+                                    "prefersBorder": true
+                                }
+                            }
+                        }]
+                    })),
+                )
+            } else if uri == "ui://mock/bad-mime" {
+                json_response(
+                    StatusCode::OK,
+                    &reply(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "text/html",
+                            "text": "<h1>Plain HTML</h1>"
+                        }]
+                    })),
+                )
+            } else {
+                json_response(
+                    StatusCode::OK,
+                    &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32002, "message": "not found" } }),
+                )
+            }
         }
         "tools/call" => {
             state.evidence.calls += 1;

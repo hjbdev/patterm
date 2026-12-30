@@ -174,6 +174,19 @@ pub const ROUTES: &[Route] = &[
         "native_figure_template_example",
     ),
     route("GET", "/api/native-figures/{sha256}", "native_figure_get"),
+    // Sandboxed HTML MCP Apps folded into Figures, reached by `?host=` for
+    // paired transcripts and pinned to the owning host's MCP server.
+    route("GET", "/api/mcp-apps/{sha256}", "mcp_app_get"),
+    route(
+        "POST",
+        "/api/mcp-apps/{sha256}/tools/call",
+        "mcp_app_tool_call",
+    ),
+    route(
+        "POST",
+        "/api/mcp-apps/{sha256}/resources/read",
+        "mcp_app_resource_read",
+    ),
     // BROWSER_TOOLS via patterm:mcp:call: the hidden integrated_image tool,
     // with `sha256` in ID_KEYS. Stored transcript images and a figure's
     // images (the Rust browser reads both here), at most 10 MiB, so the

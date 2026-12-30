@@ -150,3 +150,102 @@ pub struct NativeTemplateExample {
     pub sha256: String,
     pub data: Value,
 }
+
+/// Content Security Policy domain allowlists declared by an MCP App resource.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAppCsp {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_uri_domains: Vec<String>,
+}
+
+/// Device/browser permissions requested by an MCP App resource.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAppPermissions {
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
+    pub microphone: bool,
+    #[serde(default)]
+    pub geolocation: bool,
+    #[serde(default)]
+    pub clipboard_write: bool,
+}
+
+/// `GET /api/mcp-apps/{sha256}`: a stored MCP App figure snapshot captured when
+/// an external MCP tool with `_meta.ui.resourceUri` ran.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredMcpAppFigure {
+    pub sha256: String,
+    pub server_id: String,
+    pub server_name: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub tool_description: String,
+    pub title: String,
+    pub resource_uri: String,
+    pub tool_input: Value,
+    /// Full MCP `CallToolResult` (`content`, optional `structuredContent`, `isError`, `_meta`).
+    pub tool_result: Value,
+    pub html: String,
+    #[serde(default)]
+    pub csp: McpAppCsp,
+    #[serde(default)]
+    pub permissions: McpAppPermissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefers_border: Option<bool>,
+    pub created_at: String,
+}
+
+/// `POST /api/mcp-apps/{sha256}/tools/call`: a tool invocation initiated by an
+/// interactive MCP App view, strictly pinned to that app's originating server.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpAppToolCallRequest {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Map<String, Value>,
+    /// Set only after explicit owner confirmation in the host UI for tools whose
+    /// policy is `ask`.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// Reply to `POST /api/mcp-apps/{sha256}/tools/call`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum McpAppToolCallResponse {
+    Ok {
+        result: Value,
+    },
+    ConfirmationRequired {
+        server_name: String,
+        tool_name: String,
+        description: String,
+        hint: String,
+        arguments: Value,
+    },
+}
+
+/// `POST /api/mcp-apps/{sha256}/resources/read`: a resource read initiated by
+/// an interactive MCP App view, pinned to that app's originating server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpAppResourceReadRequest {
+    pub uri: String,
+}
+
+/// Reply to `POST /api/mcp-apps/{sha256}/resources/read`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAppResourceReadResponse {
+    pub contents: Vec<Value>,
+}

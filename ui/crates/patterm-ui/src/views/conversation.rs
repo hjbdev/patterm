@@ -138,6 +138,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
         .min_h(0.0)
         .w_full()
         .scroll(ScrollSpec::stick_bottom())
+        .on_drawn_layout_tx(|st: &mut AppState, rect, tx| {
+            st.mcp_app_set_viewport(rect);
+            tx.live_only();
+        })
         .on_scroll_tail_gap_if(120.0, |st: &mut AppState, far| {
             let changed = st.nav.transcript_far != far;
             st.nav.transcript_far = far;

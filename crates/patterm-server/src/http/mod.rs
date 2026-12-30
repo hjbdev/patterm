@@ -204,6 +204,12 @@ pub fn router_with_channels(app: App) -> (Router, Vec<String>) {
     let router = Router::new()
         .route("/health", get(frontend::health))
         .route(frontend::FIGURE_FRAME_PATH, get(frontend::figure_frame))
+        .route(frontend::MCP_APP_FRAME_PATH, get(frontend::mcp_app_frame))
+        .route(frontend::MCP_APP_HOST_PATH, get(frontend::mcp_app_host))
+        .route(
+            frontend::MCP_APP_HOST_JS_PATH,
+            get(frontend::mcp_app_host_js),
+        )
         .route(
             patterm_mcp_client::CALLBACK_PATH,
             get(mcp_servers::callback),
