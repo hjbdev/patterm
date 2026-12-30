@@ -731,31 +731,65 @@ impl AppState {
             && self.gallery.selected.is_none()
     }
 
+    /// Counts how many times `[patterm_figure:{figure_id}]` appeared in
+    /// earlier assistant messages before `row_id`, plus `local_occurrence`
+    /// inside `row_id`, so the first explicit placement reuses the exact same
+    /// slot key (`mcp-app-{figure_id}`) as the automatic card while any later
+    /// duplicate placement gets a distinct key.
+    pub(crate) fn mcp_app_placement_occurrence(
+        &self,
+        row_id: &str,
+        figure_id: &str,
+        local_occurrence: usize,
+    ) -> usize {
+        let mut prior = 0usize;
+        for row in self.conversation.older.rows.iter().chain(self.transcript_rows()) {
+            if row.id == row_id {
+                break;
+            }
+            if row.role == patterm_protocol::conversation::Role::Assistant
+                && row.text.contains("[patterm_figure:")
+            {
+                for part in crate::views::figures::split_figure_tokens(&row.text) {
+                    if let crate::views::figures::ReplyFigurePart::Figure { id } = part
+                        && id == figure_id
+                    {
+                        prior += 1;
+                    }
+                }
+            }
+        }
+        prior + local_occurrence
+    }
+
     fn active_mcp_app_slot_keys(&self) -> std::collections::HashSet<String> {
         let registry = self.figure_registry();
-        let mut placed = std::collections::HashSet::new();
+        let mut placed_counts: HashMap<String, usize> = HashMap::new();
         let mut keys = std::collections::HashSet::new();
         let rows = self.conversation.older.rows.iter().chain(self.transcript_rows());
         for row in rows.clone() {
             if row.role == patterm_protocol::conversation::Role::Assistant
                 && row.text.contains("[patterm_figure:")
             {
-                let mut figure_index = 0usize;
                 for part in crate::views::figures::split_figure_tokens(&row.text) {
                     if let crate::views::figures::ReplyFigurePart::Figure { id } = part {
+                        let occurrence = placed_counts.entry(id.clone()).or_insert(0);
                         if matches!(registry.get(&id), Some(FigureDef::McpApp { .. })) {
-                            keys.insert(format!("figure-{id}-{figure_index}"));
+                            keys.insert(crate::views::figures::mcp_app_slot_key(
+                                "",
+                                &id,
+                                *occurrence,
+                            ));
                         }
-                        placed.insert(id);
-                        figure_index += 1;
+                        *occurrence += 1;
                     }
                 }
             }
         }
         for row in rows {
             for entry in &row.execute_figures {
-                if entry.kind == FigureKind::McpApp && !placed.contains(&entry.id) {
-                    keys.insert(format!("mcp-app-{}", entry.id));
+                if entry.kind == FigureKind::McpApp && !placed_counts.contains_key(&entry.id) {
+                    keys.insert(crate::views::figures::mcp_app_slot_key("", &entry.id, 0));
                 }
             }
         }
@@ -1610,8 +1644,9 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             "idle polls must not evict an active MCP App web overlay slot"
         );
         // Once an assistant reply places `[patterm_figure:app_slot]`, the
-        // automatic `mcp-app-app_slot` slot is evicted while the placed
-        // `figure-app_slot-0` slot is kept.
+        // first explicit placement preserves the exact same `mcp-app-app_slot`
+        // slot key so the mounted iframe (and any unsaved user input inside it)
+        // is retained and repositioned rather than torn down and recreated.
         s.messages.push(ChatRow {
             id: "reply_place".into(),
             role: patterm_protocol::conversation::Role::Assistant,
@@ -1619,28 +1654,46 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             text: "Placed:\n\n[patterm_figure:app_slot]\n".into(),
             ..ChatRow::default()
         });
-        s.mcp_app_register_slot(
-            "figure-app_slot-0".into(),
-            ready_fig.clone(),
-            [10.0, 40.0, 600.0, 320.0],
+        s.figures_poll(0.0, &mut tx);
+        assert_eq!(s.figures.inner.borrow().mcp_app_slots.len(), 1);
+        assert!(
+            s.figures.inner.borrow().mcp_app_slots.contains_key("mcp-app-app_slot"),
+            "placing the figure token must keep the same mounted slot key"
         );
+        // Opening Source drops the overlay slot.
+        s.expanded_rows.insert("mcp-app-app_slot:source".into());
         s.figures_poll(0.0, &mut tx);
         assert!(
             !s.figures.inner.borrow().mcp_app_slots.contains_key("mcp-app-app_slot"),
-            "placing the figure token must drop the automatic overlay slot"
-        );
-        assert!(
-            s.figures.inner.borrow().mcp_app_slots.contains_key("figure-app_slot-0"),
-            "placed MCP App overlay slot must remain active"
-        );
-        // Opening Source drops the placed overlay slot.
-        s.expanded_rows.insert("figure-app_slot-0:source".into());
-        s.figures_poll(0.0, &mut tx);
-        assert!(
-            !s.figures.inner.borrow().mcp_app_slots.contains_key("figure-app_slot-0"),
             "opening Source must drop the inline web overlay slot"
         );
-        s.expanded_rows.remove("figure-app_slot-0:source");
+        s.expanded_rows.remove("mcp-app-app_slot:source");
+
+        // Independent captures with identical SHA values keep distinct slot keys.
+        s.messages.push(ChatRow {
+            id: "exec_slot_2".into(),
+            role: patterm_protocol::conversation::Role::Assistant,
+            kind: patterm_protocol::conversation::MessageKind::Tool,
+            execute_figures: vec![crate::state::types::FigureStoredRef {
+                id: "app_slot_2".into(),
+                sha256: hash.clone(),
+                kind: FigureKind::McpApp,
+            }],
+            ..ChatRow::default()
+        });
+        s.mcp_app_register_slot(
+            "mcp-app-app_slot".into(),
+            ready_fig.clone(),
+            [10.0, 40.0, 600.0, 320.0],
+        );
+        s.mcp_app_register_slot(
+            "mcp-app-app_slot_2".into(),
+            ready_fig.clone(),
+            [10.0, 400.0, 600.0, 320.0],
+        );
+        s.figures_poll(0.0, &mut tx);
+        assert!(s.figures.inner.borrow().mcp_app_slots.contains_key("mcp-app-app_slot"));
+        assert!(s.figures.inner.borrow().mcp_app_slots.contains_key("mcp-app-app_slot_2"));
 
         // Earlier-page MCP Apps stored in `conversation.older.rows` stay active.
         let older_hash = "b".repeat(64);

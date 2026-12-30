@@ -3748,6 +3748,7 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         let registry = state.figure_registry();
         let total = figure_parts.len();
         let mut figure_index = 0usize;
+        let mut local_occurrences: HashMap<String, usize> = HashMap::new();
         let mut part_index = 0usize;
         let mut column =
             col().key(format!("{p}reply-figures-{}", m.id)).w_full().min_w(0.0).gap(10.0);
@@ -3771,6 +3772,13 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                 }
                 crate::views::figures::ReplyFigurePart::Figure { id } => {
                     let token = format!("[patterm_figure:{id}]");
+                    let local_occ = {
+                        let count = local_occurrences.entry(id.clone()).or_insert(0);
+                        let current = *count;
+                        *count += 1;
+                        current
+                    };
+                    let app_occurrence = state.mcp_app_placement_occurrence(&m.id, &id, local_occ);
                     let card = crate::views::figures::figure_ref(
                         state,
                         cx,
@@ -3781,6 +3789,7 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                         ctx.expanded,
                         ctx.hooks.on_toggle_expand,
                         figure_index,
+                        app_occurrence,
                         &token,
                     );
                     column = column.child(prose(card, ctx));

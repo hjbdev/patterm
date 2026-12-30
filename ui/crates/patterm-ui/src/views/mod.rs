@@ -6175,18 +6175,23 @@ module.exports = {
         assert!(card.rect[2] > 0.0 && card.rect[3] > 0.0);
         assert!(card.rect[0] >= 0.0 && card.rect[0] + card.rect[2] <= 1280.0);
 
-        // Placing `[patterm_figure:app_rev]` moves the card inline and suppresses the auto duplicate.
+        // Placing `[patterm_figure:app_rev]` moves the card inline under the
+        // reply with the same stable `mcp-app-app_rev` key and suppresses any
+        // automatic duplicate.
+        let auto_y = card.rect[1];
         rt.update(|s, _| {
             s.messages[1].text = "Here is the chart:\n\n[patterm_figure:app_rev]".into();
         });
         settle(&mut rt);
         assert!(
-            find_live(&rt, "figure-app_rev-0").is_some(),
-            "explicit token renders MCP App inline"
+            find_live(&rt, "reply-figures-reply_auto").is_some(),
+            "explicit token renders reply figure container"
         );
+        let placed_card =
+            find_live(&rt, "mcp-app-app_rev:native-summary").expect("placed MCP App card");
         assert!(
-            find_live(&rt, "mcp-app-app_rev").is_none(),
-            "explicit token suppresses automatic duplicate"
+            placed_card.rect[1] > auto_y,
+            "placed MCP App moved below the reply text without duplicating"
         );
 
         // Mobile viewport bounds check (`390x844`).
@@ -6194,7 +6199,7 @@ module.exports = {
             Runtime::new(rt.state, super::view, (390.0, 844.0), Env::new(true, 1.0));
         settle(&mut mobile_rt);
         let mobile_card =
-            find_live(&mobile_rt, "figure-app_rev-0:native-summary").expect("mobile card");
+            find_live(&mobile_rt, "mcp-app-app_rev:native-summary").expect("mobile card");
         assert!(mobile_card.rect[0] >= 0.0 && mobile_card.rect[0] + mobile_card.rect[2] <= 390.0);
     }
 

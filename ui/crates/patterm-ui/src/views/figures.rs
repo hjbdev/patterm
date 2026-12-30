@@ -112,8 +112,20 @@ pub(crate) fn with_figure_notes(rows: &[ChatRow]) -> Vec<Cow<'_, ChatRow>> {
         .collect()
 }
 
+/// Stable slot/card key for an MCP App figure ID. Both the automatic card and
+/// the first explicit `[patterm_figure:<id>]` placement use occurrence `0` so
+/// the mounted web iframe preserves unsaved user state when a reply places it.
+pub(crate) fn mcp_app_slot_key(key_prefix: &str, figure_id: &str, occurrence: usize) -> String {
+    if occurrence == 0 {
+        format!("{key_prefix}mcp-app-{figure_id}")
+    } else {
+        format!("{key_prefix}mcp-app-{figure_id}-{occurrence}")
+    }
+}
+
 /// One transcript figure reference: the resolved native figure card, a
 /// loading placeholder, an error, or the muted missing-page text.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn figure_ref(
     s: &AppState,
     cx: &Cx<AppState>,
@@ -124,6 +136,7 @@ pub(crate) fn figure_ref(
     expanded: &HashSet<String>,
     on_toggle: fn(&mut AppState, &str),
     index: usize,
+    mcp_app_occurrence: usize,
     token: &str,
 ) -> El {
     let c = ds::c();
@@ -141,7 +154,8 @@ pub(crate) fn figure_ref(
             .child(note.key(key).font(crate::ds::ty::caption()).color(c.text_muted).wrap());
     };
     if let FigureDef::McpApp { sha256 } = def {
-        return mcp_app_card(s, sha256, &key, expanded, on_toggle);
+        let app_key = mcp_app_slot_key(key_prefix, figure_id, mcp_app_occurrence);
+        return mcp_app_card(s, sha256, &app_key, expanded, on_toggle);
     }
     let title = match def {
         FigureDef::Inline(create) => create.title.clone(),
@@ -363,7 +377,7 @@ pub(crate) fn mcp_app_auto_card(
     expanded: &HashSet<String>,
     on_toggle: fn(&mut AppState, &str),
 ) -> El {
-    let key = format!("{key_prefix}mcp-app-{figure_id}");
+    let key = mcp_app_slot_key(key_prefix, figure_id, 0);
     mcp_app_card(s, sha256, &key, expanded, on_toggle)
 }
 
