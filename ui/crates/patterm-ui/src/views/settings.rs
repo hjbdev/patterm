@@ -4457,5 +4457,37 @@ module.exports = {
 
         s.settings_auto_mode_step_threshold(ThresholdField::MinRiskLow, 5);
         assert_eq!(s.settings.auto_mode.view.settings.custom_thresholds, None);
+
+        // Reopen another section first, then select Auto mode via the rail: must trigger load.
+        s.open_tab(crate::state::Tab::Conversation);
+        s.open_settings(SettingsSection::LookAndFeel);
+        assert!(!s.settings.auto_mode.loaded);
+        assert!(!s.settings.auto_mode.loading);
+        s.settings_select(SettingsSection::AutoMode);
+        assert!(s.settings.auto_mode.loading);
+        assert!(!s.settings.auto_mode.loaded);
+
+        // After settings load, a settings data-changed push must still refresh Auto mode.
+        let mut perm_view = AutoPermissionSettingsView::default();
+        perm_view.settings.preset = AutoPermissionPreset::Permissive;
+        s.on_net_event(
+            NetEvent::RpcReply {
+                id: "settings:auto_mode:get".into(),
+                ok: true,
+                result: serde_json::to_value(perm_view).ok(),
+                error: None,
+            },
+            &mut Default::default(),
+        );
+        assert!(s.settings.auto_mode.loaded);
+        assert!(!s.settings.auto_mode.loading);
+        s.on_net_event(
+            NetEvent::ServerPush {
+                kind: "data-changed".into(),
+                payload: serde_json::json!({"topics": ["settings"]}),
+            },
+            &mut Default::default(),
+        );
+        assert!(s.settings.auto_mode.loading);
     }
 }

@@ -1822,6 +1822,8 @@ impl AppState {
             self.settings_ensure_telemetry();
         } else if section == SettingsSection::Sandboxes {
             self.settings_sandboxes_read();
+        } else if section == SettingsSection::AutoMode {
+            self.settings_ensure_auto_mode();
         }
         if section == SettingsSection::Notifications {
             self.ensure_notifications_page_loaded();
@@ -1900,7 +1902,7 @@ impl AppState {
         self.settings_read_notifications();
         self.settings_get("auto_summaries", "/api/settings/auto-summaries");
         self.settings_get("idle_compaction", "/api/settings/idle-compaction");
-        self.settings_ensure_auto_mode();
+        self.settings_load_auto_mode();
         self.settings_figures_read();
     }
 
