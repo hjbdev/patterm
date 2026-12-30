@@ -573,6 +573,12 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.context.sidebar_open = false;
         s.ensure_usage_loaded();
     }),
+    ("sandboxes-dashboard", |s| {
+        s.tab = Tab::Sandboxes;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.ensure_sandboxes_dashboard_loaded();
+    }),
     ("history", |s| {
         s.tab = Tab::ProjectPages;
         s.mobile_screen = MobileScreen::Detail;
@@ -713,9 +719,15 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.close_bot_work_log() {
             return true;
         }
-        // An open list in the automation form closes itself first.
+        // An open list in the automation form or sandboxes dashboard closes itself first.
         if !s.has_blocking_modal() {
             if s.tab == Tab::Routines && s.routines_picker_open() {
+                return false;
+            }
+            if s.tab == Tab::Sandboxes
+                && (s.sandboxes.dashboard.project_combo.is_open()
+                    || s.sandboxes.dashboard.host.picker.is_open())
+            {
                 return false;
             }
             if s.routines_step_back() {

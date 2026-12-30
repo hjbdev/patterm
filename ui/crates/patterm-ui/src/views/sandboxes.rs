@@ -33,14 +33,23 @@ pub fn sidebar_badge(sess: &SessionEntry) -> Option<El> {
             SandboxState::Provisioning => format!("{} · Starting", sb.provider_label),
             SandboxState::Failed => format!("{} · Failed", sb.provider_label),
             SandboxState::Destroyed => format!("{} · Destroyed", sb.provider_label),
+            SandboxState::Ready if sb.error.as_deref().is_some_and(|e| !e.trim().is_empty()) => {
+                format!("{} · Error", sb.provider_label)
+            }
             _ => sb.provider_label.clone(),
         })
         .unwrap_or_else(|| PROVIDER_LABEL.to_owned());
-    let (bg, fg) = match sess.sandbox.as_ref().map(|sb| sb.state) {
-        Some(SandboxState::Provisioning | SandboxState::Cancelling | SandboxState::Destroying) => {
+    let (bg, fg) = match sess.sandbox.as_ref() {
+        Some(sb)
+            if matches!(
+                sb.state,
+                SandboxState::Provisioning | SandboxState::Cancelling | SandboxState::Destroying
+            ) || (sb.state == SandboxState::Ready
+                && sb.error.as_deref().is_some_and(|e| !e.trim().is_empty())) =>
+        {
             (c.warning.alpha(0.16), c.warning)
         }
-        Some(SandboxState::Failed) => (c.danger.alpha(0.16), c.danger),
+        Some(sb) if sb.state == SandboxState::Failed => (c.danger.alpha(0.16), c.danger),
         _ => (c.muted, c.text_muted),
     };
     Some(
@@ -61,10 +70,13 @@ pub fn sidebar_badge(sess: &SessionEntry) -> Option<El> {
 /// Sprites sandbox (and never allows mutating placement on an existing session).
 pub fn header_pill(info: &ActiveSandboxInfo, k: &Kit, mobile: bool) -> El {
     let c = ds::c();
+    let has_ready_error = info.state == SandboxState::Ready
+        && info.error.as_deref().is_some_and(|e| !e.trim().is_empty());
     let (bg, fg) = match info.state {
         SandboxState::Provisioning | SandboxState::Cancelling | SandboxState::Destroying => {
             (c.warning.alpha(0.16), c.warning)
         }
+        SandboxState::Ready if has_ready_error => (c.warning.alpha(0.16), c.warning),
         SandboxState::Failed => (c.danger.alpha(0.16), c.danger),
         SandboxState::Destroyed | SandboxState::Cancelled => (c.muted, c.text_muted),
         SandboxState::Ready => (c.muted, c.primary),
@@ -103,16 +115,20 @@ pub fn header_pill(info: &ActiveSandboxInfo, k: &Kit, mobile: bool) -> El {
         .child(icon(&icons::CUBE, 12.0).color(fg))
         .child(text(shown_label).font(ty::host_badge()).color(fg).single_line())
         .children((!mobile).then(|| {
-            Badge::new(sandbox_state_label(info.state))
-                .variant(match info.state {
-                    SandboxState::Ready => BadgeVariant::Success,
-                    SandboxState::Provisioning
-                    | SandboxState::Cancelling
-                    | SandboxState::Destroying => BadgeVariant::Warning,
-                    SandboxState::Failed => BadgeVariant::Danger,
-                    SandboxState::Cancelled | SandboxState::Destroyed => BadgeVariant::Subtle,
-                })
-                .build(k)
+            if has_ready_error {
+                Badge::new("Ready · error").variant(BadgeVariant::Warning).build(k)
+            } else {
+                Badge::new(sandbox_state_label(info.state))
+                    .variant(match info.state {
+                        SandboxState::Ready => BadgeVariant::Success,
+                        SandboxState::Provisioning
+                        | SandboxState::Cancelling
+                        | SandboxState::Destroying => BadgeVariant::Warning,
+                        SandboxState::Failed => BadgeVariant::Danger,
+                        SandboxState::Cancelled | SandboxState::Destroyed => BadgeVariant::Subtle,
+                    })
+                    .build(k)
+            }
         }))
 }
 
@@ -139,9 +155,13 @@ pub fn conversation_card(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
         || git_status
             .and_then(|g| g.publish_request.as_ref())
             .is_some_and(|r| !r.dismissed);
+    let has_ready_error = info.state == SandboxState::Ready
+        && info.error.as_deref().is_some_and(|e| !e.trim().is_empty());
+    let unverified_cleanup = !info.cleanup_verified && (is_terminal_or_failed || has_ready_error);
     let expanded = is_provisioning
         || is_transitioning
         || is_terminal_or_failed
+        || has_ready_error
         || has_publish_request
         || !info.unsent_prompts.is_empty()
         || !info.unconfirmed_prompts.is_empty()
@@ -157,6 +177,7 @@ pub fn conversation_card(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             SandboxState::Provisioning | SandboxState::Cancelling | SandboxState::Destroying => {
                 c.warning
             }
+            SandboxState::Ready if has_ready_error => c.warning,
             SandboxState::Failed => c.danger,
             _ => c.text_muted,
         }))
@@ -168,7 +189,9 @@ pub fn conversation_card(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(
+        .child(if has_ready_error {
+            Badge::new("Ready · error").variant(BadgeVariant::Warning).build(k)
+        } else {
             Badge::new(sandbox_state_label(info.state))
                 .variant(match info.state {
                     SandboxState::Ready => BadgeVariant::Success,
@@ -178,11 +201,13 @@ pub fn conversation_card(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                     SandboxState::Failed => BadgeVariant::Danger,
                     SandboxState::Cancelled | SandboxState::Destroyed => BadgeVariant::Subtle,
                 })
-                .build(k),
-        );
+                .build(k)
+        });
 
     if info.cleanup_verified {
         top = top.child(Badge::new("Cleanup verified").variant(BadgeVariant::Subtle).build(k));
+    } else if unverified_cleanup {
+        top = top.child(Badge::new("Cleanup unverified").variant(BadgeVariant::Warning).build(k));
     }
     if let Some(branch) = info.assigned_branch.as_deref() {
         top = top.child(

@@ -168,6 +168,7 @@ pub enum PaletteGlyph {
     Settings,
     Feed,
     Usage,
+    Sandboxes,
     Routines,
     Timer,
     Pause,
@@ -229,10 +230,11 @@ pub enum PaletteAction {
         id: String,
         confirmation: Option<String>,
     },
-    /// Open Settings, Usage, or Scheduled.
+    /// Open Settings, Usage, Sandboxes, or Scheduled.
     OpenSettings,
     OpenFeed,
     OpenUsage,
+    OpenSandboxes,
     OpenRoutines,
     /// Drill into the launch page and its harness, preset and worktree choices.
     OpenLaunch,
@@ -1230,6 +1232,8 @@ fn server_glyph(cmd: &ServerCommand) -> PaletteGlyph {
         PaletteGlyph::Feed
     } else if id.starts_with("renderer:usage") {
         PaletteGlyph::Usage
+    } else if id.starts_with("renderer:sandboxes") {
+        PaletteGlyph::Sandboxes
     } else if id.starts_with("renderer:routines") {
         PaletteGlyph::Routines
     } else if id.contains("terminal") || id.starts_with("spawn:process") {
@@ -1501,6 +1505,7 @@ impl AppState {
             Tab::Settings => "settings",
             Tab::Routines => "routines",
             Tab::Usage => "usage",
+            Tab::Sandboxes => "sandboxes",
             Tab::Feed => "feed",
         }
     }
@@ -1961,6 +1966,7 @@ impl AppState {
             "settings" => self.open_settings(super::settings::SettingsSection::LookAndFeel),
             "routines" => self.open_routines_list(),
             "usage" => self.open_tab(Tab::Usage),
+            "sandboxes" => self.open_tab(Tab::Sandboxes),
             "feed" => self.open_tab(Tab::Feed),
             "bots" => self.open_tab(Tab::Bots),
             "agents" => self.open_tab(Tab::Conversation),
@@ -2202,6 +2208,13 @@ impl AppState {
             PaletteSection::Navigation,
             PaletteGlyph::Usage,
             PaletteAction::OpenUsage,
+        ));
+        rows.push(row(
+            "renderer:sandboxes".into(),
+            "Sandboxes",
+            PaletteSection::Navigation,
+            PaletteGlyph::Sandboxes,
+            PaletteAction::OpenSandboxes,
         ));
         rows.push(row(
             "renderer:routines".into(),
@@ -3414,6 +3427,7 @@ impl AppState {
             }
             PaletteAction::OpenFeed => self.open_tab(Tab::Feed),
             PaletteAction::OpenUsage => self.open_tab(Tab::Usage),
+            PaletteAction::OpenSandboxes => self.open_tab(Tab::Sandboxes),
             PaletteAction::OpenRoutines => self.open_routines_list(),
             PaletteAction::LaunchAgent => self.palette_launch_agent(&text),
             PaletteAction::ResumeConversation(_) => {}

@@ -278,8 +278,8 @@ async fn resolve_cwd(
     }
 }
 
-/// Only a running, empty agent session in the same project is replaced.
-/// Anything else stays open beside the resumed conversation.
+/// Local history may replace only an empty local tab in the same project.
+/// Keep sandbox tabs open: closing one would take the send lock again in Stop.
 async fn replaceable(
     app: &App,
     process_id: &str,
@@ -289,7 +289,8 @@ async fn replaceable(
     let row: Option<i64> = sqlx::query_scalar(
         "select 1 from sessions
          join processes on processes.id = sessions.process_id
-         where sessions.process_id = ? and sessions.project_id = ? and processes.status = 'running'",
+         where sessions.process_id = ? and sessions.project_id = ?
+           and sessions.placement = 'local' and processes.status = 'running'",
     )
     .bind(process_id)
     .bind(project_id)

@@ -26,6 +26,7 @@ pub mod project_logo;
 pub mod project_pages;
 pub mod routines;
 pub mod sandboxes;
+pub mod sandboxes_dashboard;
 pub mod sandboxes_git;
 pub mod secrets;
 pub mod settings;
@@ -461,6 +462,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
     let content = match s.tab {
         Tab::Settings => settings::view(s, k, cx, false, layer),
         Tab::Usage => usage::view(s, k, false, layer),
+        Tab::Sandboxes => sandboxes_dashboard::view(s, k, false, layer),
         _ => routines::view(s, k, false, layer),
     };
     let (title, subtitle, header_actions) = match s.tab {
@@ -469,6 +471,11 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
             s.tab.standalone_title(),
             usage::header_subtitle(s),
             usage::host_picker(s, k, layer, false).into_iter().collect(),
+        ),
+        Tab::Sandboxes => (
+            s.tab.standalone_title(),
+            sandboxes_dashboard::header_subtitle(s),
+            sandboxes_dashboard::header_actions(s, k, layer, false),
         ),
         _ => (s.tab.standalone_title(), None, routines::header_actions(s, k, layer)),
     };
@@ -635,6 +642,13 @@ fn mode_rail(s: &AppState) -> El {
                 .child(utility_btn("rail-usage", &icons::GAUGE, "Usage", false, |st| {
                     st.open_tab(Tab::Usage)
                 }))
+                .child(utility_btn(
+                    "rail-sandboxes",
+                    &icons::CUBE,
+                    "Sandboxes",
+                    false,
+                    |st| st.open_tab(Tab::Sandboxes),
+                ))
                 .child(utility_btn(
                     "rail-settings",
                     &icons::SETTINGS,
@@ -911,6 +925,7 @@ pub(crate) fn workspace_card(
         Tab::Settings => settings::view(s, k, cx, mobile, layer),
         Tab::Routines => routines::view(s, k, mobile, layer),
         Tab::Usage => usage::view(s, k, mobile, layer),
+        Tab::Sandboxes => sandboxes_dashboard::view(s, k, mobile, layer),
         Tab::Feed => feed::view(s, k, cx, mobile, layer),
     };
     let drawer = !mobile && s.shell.terminal_drawer_open && s.tab != Tab::Terminal;
@@ -2817,6 +2832,334 @@ mod verification {
                 })
                 .count();
             assert_eq!(count, 90);
+
+            // Sandboxes dashboard
+            let mut state = AppState::demo();
+            state.mobile_screen = MobileScreen::Detail;
+            state.open_tab(Tab::Sandboxes);
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in [
+                "sandboxes-dash-page",
+                "sandboxes-dash-overview",
+                "sandboxes-dash-capacity",
+                "sandboxes-dash-attention",
+                "sandboxes-dash-activity",
+                "sandboxes-dash-chart",
+                "sandboxes-dash-chart-title",
+                "sandboxes-dash-workspaces",
+                "sandboxes-dash-search",
+                "dash-sandbox-row-sandbox_demo_1",
+            ] {
+                let el = find_live(&rt, key).unwrap_or_else(|| panic!("{key} missing at {vw}"));
+                assert_within_width(&el, vw, key);
+            }
+            let title_text = find_live(&rt, "sandboxes-dash-chart-title")
+                .and_then(|e| e.text)
+                .unwrap_or_default();
+            assert!(
+                title_text.contains("UTC"),
+                "chart title indicates UTC day boundaries: {title_text}"
+            );
+            assert!(
+                find_live(&rt, "sandboxes-dash-chart-clipped").is_none(),
+                "30d range is not clipped"
+            );
+
+            // Range 'All' with a launch older than 90 days explicitly labels last-90-days UTC clipping.
+            rt.update(|s, _| {
+                if let Some(list) = s.sandboxes.dashboard.sandboxes.as_mut() {
+                    let mut old = list[0].clone();
+                    old.id = "sandbox_old_120d".into();
+                    old.created_at = "2026-06-01T10:00:00Z".into();
+                    old.ready_at = Some("2026-06-01T10:00:30Z".into());
+                    list.push(old);
+                }
+                s.set_sandboxes_dashboard_range(
+                    crate::state::sandboxes_dashboard::SandboxDashboardRange::All,
+                );
+            });
+            settle(&mut rt);
+            let clipped_title = find_live(&rt, "sandboxes-dash-chart-title")
+                .and_then(|e| e.text)
+                .unwrap_or_default();
+            assert!(
+                clipped_title.contains("last 90 days") && clipped_title.contains("UTC"),
+                "clipped All chart title labels last 90 days UTC: {clipped_title}"
+            );
+            let clipped_note = find_live(&rt, "sandboxes-dash-chart-clipped")
+                .expect("clipped All range shows last-90-days note");
+            assert_within_width(&clipped_note, vw, "sandboxes-dash-chart-clipped");
+        }
+
+        // Reply-order independence: settings GET failure is preserved when list GET succeeds
+        // in either order, capacity shows unavailable (never invented 5), and workspaces stay accessible.
+        for settings_first in [true, false] {
+            let mut state = AppState::live();
+            state.conn = crate::state::ConnState::Live;
+            state.tab = Tab::Sandboxes;
+            state.mobile_screen = MobileScreen::Detail;
+            state.sandboxes.dashboard.loading_settings = true;
+            state.sandboxes.dashboard.loading_list = true;
+            let settings_id = state.sandboxes.dashboard.host.fence("sandbox_dash:settings");
+            let list_id = state.sandboxes.dashboard.host.fence("sandbox_dash:list");
+            let list_payload = serde_json::json!({
+                "sandboxes": crate::state::sandboxes_dashboard::demo_dashboard_sandboxes()
+            });
+            if settings_first {
+                state.on_sandbox_dashboard_reply(
+                    &settings_id,
+                    false,
+                    None,
+                    Some("Settings endpoint failed".into()),
+                );
+                state.on_sandbox_dashboard_reply(&list_id, true, Some(list_payload), None);
+            } else {
+                state.on_sandbox_dashboard_reply(&list_id, true, Some(list_payload), None);
+                state.on_sandbox_dashboard_reply(
+                    &settings_id,
+                    false,
+                    None,
+                    Some("Settings endpoint failed".into()),
+                );
+            }
+            assert_eq!(
+                state.sandboxes.dashboard.settings_error.as_deref(),
+                Some("Settings endpoint failed"),
+                "settings error preserved (settings_first={settings_first})"
+            );
+            assert!(state.sandboxes.dashboard.settings.is_none());
+            let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert!(find_live(&rt, "sandboxes-dash-error").is_some());
+            let cap_val = find_live(&rt, "sandboxes-dash-capacity-value")
+                .and_then(|e| e.text)
+                .unwrap_or_default();
+            assert!(
+                !cap_val.contains("/ 5"),
+                "unknown capacity must not invent / 5: {cap_val}"
+            );
+            assert!(
+                find_live(&rt, "dash-sandbox-row-sandbox_demo_1").is_some(),
+                "existing workspaces remain accessible when settings GET fails"
+            );
+        }
+
+        // List GET failure never claims "All clear" and shows unavailable when list cannot load.
+        {
+            let mut state = AppState::live();
+            state.conn = crate::state::ConnState::Live;
+            state.tab = Tab::Sandboxes;
+            state.mobile_screen = MobileScreen::Detail;
+            state.sandboxes.dashboard.loading_settings = true;
+            state.sandboxes.dashboard.loading_list = true;
+            let settings_id = state.sandboxes.dashboard.host.fence("sandbox_dash:settings");
+            let list_id = state.sandboxes.dashboard.host.fence("sandbox_dash:list");
+            state.on_sandbox_dashboard_reply(
+                &settings_id,
+                false,
+                None,
+                Some("Settings unavailable".into()),
+            );
+            state.on_sandbox_dashboard_reply(
+                &list_id,
+                false,
+                None,
+                Some("List unavailable".into()),
+            );
+            let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert_eq!(
+                find_live(&rt, "sandboxes-dash-capacity-value").and_then(|e| e.text).as_deref(),
+                Some("Unavailable")
+            );
+            assert_eq!(
+                find_live(&rt, "sandboxes-dash-attention-value").and_then(|e| e.text).as_deref(),
+                Some("Unavailable"),
+                "list failure must not claim All clear"
+            );
+            assert!(find_live(&rt, "sandboxes-dash-list-unavailable").is_some());
+        }
+
+        // PR #494 (1): Failed Destroy restored to Ready with error + cleanup_verified=false
+        // counts as needing attention / cleanup unverified, never All clear, and distinguishes
+        // healthy Ready from Ready with error.
+        {
+            let mut state = AppState::demo();
+            state.mobile_screen = MobileScreen::Detail;
+            state.open_tab(Tab::Sandboxes);
+            let mut ws = crate::state::sandboxes::demo_sandbox_workspace();
+            ws.id = "sandbox_destroy_failed".into();
+            ws.state = patterm_protocol::sandboxes::SandboxState::Ready;
+            ws.phase = patterm_protocol::sandboxes::SandboxPhase::Ready;
+            ws.status_message = Some("Destroy failed — retry to verify cleanup".into());
+            ws.error = Some("Sprites API 503 during delete".into());
+            ws.cleanup_verified = false;
+            ws.unsent_prompts.clear();
+            ws.unconfirmed_prompts.clear();
+            assert!(crate::state::sandboxes_dashboard::cleanup_unverified(&ws));
+            assert!(crate::state::sandboxes_dashboard::needs_attention(&ws));
+            assert!(!crate::state::sandboxes_dashboard::is_healthy_ready(&ws));
+            let m = crate::state::sandboxes_dashboard::compute_dashboard_metrics(
+                Some(std::slice::from_ref(&ws)),
+                state.sandboxes.dashboard.settings.as_ref(),
+                crate::state::sandboxes_dashboard::SandboxDashboardRange::Month,
+                None,
+                state.sandboxes.dashboard.now(),
+            );
+            assert_eq!(m.ready_count, 0);
+            assert_eq!(m.ready_error_count, 1);
+            assert_eq!(m.unverified_cleanup_total, 1);
+            assert_eq!(m.attention_count, 1);
+
+            state.sandboxes.dashboard.sandboxes = Some(vec![ws.clone()]);
+            state.set_sandboxes_dashboard_status(
+                crate::state::sandboxes_dashboard::SandboxStatusFilter::Attention,
+            );
+            let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert_eq!(
+                find_live(&rt, "sandboxes-dash-attention-value").and_then(|e| e.text).as_deref(),
+                Some("1"),
+                "failed Destroy restored to Ready must never display All clear"
+            );
+            assert!(
+                find_live(&rt, "dash-sandbox-row-sandbox_destroy_failed").is_some(),
+                "Needs attention filter includes failed Destroy restored to Ready"
+            );
+            assert!(
+                rt.elements().iter().any(|e| e.text.as_deref() == Some("Ready · error")),
+                "failed Destroy Ready badge is distinguished from healthy Ready"
+            );
+            assert!(
+                rt.elements().iter().any(|e| e.text.as_deref() == Some("Cleanup unverified")),
+                "failed Destroy Ready shows Cleanup unverified badge"
+            );
+        }
+
+        // PR #494 (2): Complete list overrides stale settings.active_count (e.g. paired host
+        // after Destroy), and re-entering Tab::Sandboxes refreshes paired hosts.
+        {
+            let mut state = AppState::live();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = crate::state::ConnState::Live;
+            state.sandboxes.dashboard.host.select(Some("mac-studio".into()));
+            let mut stale_settings = crate::state::sandboxes::demo_settings_view(true, true, 5, 5);
+            stale_settings.active_count = 5;
+            let mut active_ws = crate::state::sandboxes::demo_sandbox_workspace();
+            active_ws.id = "mac-studio:sb_1".into();
+            active_ws.host = Some("mac-studio".into());
+            active_ws.state = patterm_protocol::sandboxes::SandboxState::Ready;
+            let mut destroyed_ws = active_ws.clone();
+            destroyed_ws.id = "mac-studio:sb_2".into();
+            destroyed_ws.state = patterm_protocol::sandboxes::SandboxState::Destroyed;
+            destroyed_ws.cleanup_verified = true;
+
+            state.sandboxes.dashboard.settings = Some(stale_settings);
+            state.sandboxes.dashboard.sandboxes = Some(vec![active_ws, destroyed_ws]);
+            state.sandboxes.dashboard.loaded = true;
+            state.tab = Tab::Sandboxes;
+            state.mobile_screen = MobileScreen::Detail;
+
+            let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert_eq!(
+                find_live(&rt, "sandboxes-dash-capacity-value").and_then(|e| e.text).as_deref(),
+                Some("1 / 5"),
+                "complete list active count overrides stale settings.active_count=5"
+            );
+
+            // Leaving and re-entering Sandboxes for a paired host triggers a fresh read.
+            rt.update(|s, _| {
+                s.tab = Tab::Conversation;
+                s.open_tab(Tab::Sandboxes);
+            });
+            assert!(
+                rt.state.sandboxes.dashboard.loading_list
+                    && rt.state.sandboxes.dashboard.loading_settings,
+                "re-entering Sandboxes refreshes paired host"
+            );
+        }
+
+        // PR #494 (3): Relevant sandbox process exit refreshes stale can_resume without
+        // excessive requests on unrelated changes or while away from the dashboard.
+        {
+            let mut state = AppState::live();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = crate::state::ConnState::Live;
+            state.sandboxes.dashboard.loaded = true;
+            state.tab = Tab::Sandboxes;
+
+            // Unrelated change (empty transitions): no refresh.
+            state.sandboxes_on_process_status_changes(&[]);
+            assert!(!state.sandboxes.dashboard.loading());
+
+            // Relevant local sandbox process exit while viewing dashboard triggers one refresh.
+            state.sandboxes_on_process_status_changes(&[("sess_sb_1".into(), "sb_1".into(), None)]);
+            assert!(state.sandboxes.dashboard.loading_list);
+
+            // While away from dashboard, relevant exit marks stale without fetching immediately.
+            state.sandboxes.dashboard.loading_list = false;
+            state.sandboxes.dashboard.loading_settings = false;
+            state.sandboxes.dashboard.loaded = true;
+            state.tab = Tab::Conversation;
+            let mut ws = crate::state::sandboxes::demo_sandbox_workspace();
+            ws.can_resume = false;
+            state.conversation.placement =
+                Some(patterm_protocol::sandboxes::SessionPlacement::Sandbox);
+            state.conversation.sandbox = Some(Box::new(ws.clone()));
+            state.selected_session_id = Some(ws.session_id.clone());
+            state.sandboxes_on_process_status_changes(&[(
+                ws.session_id.clone(),
+                ws.id.clone(),
+                None,
+            )]);
+            assert!(
+                !state.sandboxes.dashboard.loaded,
+                "dashboard marked stale for next entry"
+            );
+            assert!(!state.sandboxes.dashboard.loading(), "no dashboard GET while away");
+            assert!(
+                state.sandboxes.fetching_workspaces.contains(&ws.id),
+                "active sandboxed conversation fetches fresh can_resume once"
+            );
+            // Duplicate signal while in-flight stays deduplicated.
+            state.sandboxes_on_process_status_changes(&[(
+                ws.session_id.clone(),
+                ws.id.clone(),
+                None,
+            )]);
+            assert_eq!(state.sandboxes.fetching_workspaces.len(), 1);
+            // Re-entering Sandboxes triggers a refresh for stale dashboard.
+            state.open_tab(Tab::Sandboxes);
+            assert!(state.sandboxes.dashboard.loading_list);
+        }
+
+        // PR #494 (4): sandbox_open_session lets select_session call bind_project so Project A's
+        // new-conversation draft is saved under Project A and never carried into Project B.
+        {
+            let mut state = AppState::demo();
+            state.select_project("proj_patterm");
+            state.shell.launch_prompt = rune::TextEdit::new("Draft belonging to project A");
+            state.open_tab(Tab::Sandboxes);
+            // sandbox_demo_3 belongs to proj_api (Project B).
+            state.sandbox_open_session("sandbox_demo_3");
+            assert_eq!(state.selected_project_id.as_deref(), Some("proj_api"));
+            assert_eq!(
+                state.shell.launch_prompt.text, "",
+                "project A's draft must not bleed into project B"
+            );
+            state.select_project("proj_patterm");
+            assert_eq!(
+                state.shell.launch_prompt.text, "Draft belonging to project A",
+                "project A's new-conversation draft is preserved by bind_project"
+            );
         }
     }
 
@@ -3084,6 +3427,9 @@ mod verification {
         assert!(live.routines.clock.is_none());
         assert!(live.usage.summary.is_none());
         assert!(live.usage.clock.is_none());
+        assert!(live.sandboxes.dashboard.settings.is_none());
+        assert!(live.sandboxes.dashboard.sandboxes.is_none());
+        assert!(live.sandboxes.dashboard.clock.is_none());
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut state = AppState::live();
             state.tab = Tab::Usage;
@@ -3091,6 +3437,10 @@ mod verification {
             let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
             assert!(find_live(&rt, "usage-page").is_some());
+            rt.update(|s, _| s.tab = Tab::Sandboxes);
+            settle(&mut rt);
+            assert!(find_live(&rt, "sandboxes-dash-page").is_some());
+            assert!(find_live(&rt, "dash-sandbox-row-sandbox_demo_1").is_none());
             rt.update(|s, _| s.tab = Tab::Routines);
             settle(&mut rt);
             assert!(find_live(&rt, "routines-page").is_some());
@@ -3100,6 +3450,7 @@ mod verification {
         let state = AppState::demo();
         assert!(!state.routines.routines.is_empty());
         assert!(state.usage.summary.is_some());
+        assert!(state.sandboxes.dashboard.sandboxes.is_some());
         let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt.update(|s, tx| {
@@ -3113,6 +3464,12 @@ mod verification {
         assert!(s.routines.clock.is_none(), "demo routine clock leaked");
         assert!(s.usage.summary.is_none(), "demo usage summary leaked");
         assert!(s.usage.clock.is_none(), "demo usage clock leaked");
+        assert!(
+            s.sandboxes.dashboard.settings.is_none(),
+            "demo sandbox settings leaked"
+        );
+        assert!(s.sandboxes.dashboard.sandboxes.is_none(), "demo sandbox list leaked");
+        assert!(s.sandboxes.dashboard.clock.is_none(), "demo sandbox clock leaked");
         assert!(find_live(&rt, "routine-row-routine_roundup").is_none());
     }
 
@@ -3336,6 +3693,7 @@ mod verification {
                 "Search or jump to",
                 "Automations",
                 "Usage",
+                "Sandboxes",
                 "Settings"
             ],
             "rail holds the three modes, the feed and Vue's foot utilities, in order"
@@ -3398,6 +3756,7 @@ mod verification {
         for (key, tab, page) in [
             ("rail-settings", Tab::Settings, None),
             ("rail-usage", Tab::Usage, Some("usage-page")),
+            ("rail-sandboxes", Tab::Sandboxes, Some("sandboxes-dash-page")),
             ("rail-scheduled", Tab::Routines, Some("routines-page")),
         ] {
             let mut rt = demo_rt(1280.0, 800.0);

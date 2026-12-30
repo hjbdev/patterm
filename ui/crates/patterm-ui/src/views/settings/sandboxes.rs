@@ -384,8 +384,12 @@ fn save_token_btn_inline(s: &AppState, k: &Kit, supported: bool) -> El {
     .key("settings-sandboxes-token-save")
 }
 
-fn state_badge(state: SandboxState, k: &Kit) -> El {
-    let variant = match state {
+fn state_badge(ws: &SandboxWorkspace, k: &Kit) -> El {
+    if ws.state == SandboxState::Ready && crate::state::sandboxes_dashboard::has_workspace_error(ws)
+    {
+        return Badge::new("Ready · error").variant(BadgeVariant::Warning).build(k);
+    }
+    let variant = match ws.state {
         SandboxState::Ready => BadgeVariant::Success,
         SandboxState::Provisioning | SandboxState::Cancelling | SandboxState::Destroying => {
             BadgeVariant::Warning
@@ -393,7 +397,7 @@ fn state_badge(state: SandboxState, k: &Kit) -> El {
         SandboxState::Failed => BadgeVariant::Danger,
         SandboxState::Cancelled | SandboxState::Destroyed => BadgeVariant::Subtle,
     };
-    Badge::new(sandbox_state_label(state)).variant(variant).build(k)
+    Badge::new(sandbox_state_label(ws.state)).variant(variant).build(k)
 }
 
 fn workspace_item(s: &AppState, ws: &SandboxWorkspace, k: &Kit, fit: Fit) -> El {
@@ -415,10 +419,13 @@ fn workspace_item(s: &AppState, ws: &SandboxWorkspace, k: &Kit, fit: Fit) -> El 
                 .truncate(),
         )
         .child(subtle_badge(&ws.provider_label, k))
-        .child(state_badge(ws.state, k))
+        .child(state_badge(ws, k))
         .child(subtle_badge(ws.harness.label(), k));
     if ws.cleanup_verified {
         title = title.child(Badge::new("Cleanup verified").variant(BadgeVariant::Subtle).build(k));
+    } else if crate::state::sandboxes_dashboard::cleanup_unverified(ws) {
+        title =
+            title.child(Badge::new("Cleanup unverified").variant(BadgeVariant::Warning).build(k));
     }
     if let Some(branch) = &ws.assigned_branch {
         title = title.child(subtle_badge(branch, k));
