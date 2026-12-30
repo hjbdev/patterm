@@ -174,6 +174,7 @@ impl PermissionBroker {
         cwd: &str,
         project_name: &str,
         worktrees: &[String],
+        untrusted_external_context: bool,
         settings: &AutoPermissionSettings,
         snapshot: &mut Snapshot,
     ) {
@@ -198,7 +199,11 @@ impl PermissionBroker {
             return;
         }
 
-        let latest_user_prompt = latest_message_text(&snapshot.messages, Role::User);
+        let latest_user_prompt = if untrusted_external_context {
+            None
+        } else {
+            latest_message_text(&snapshot.messages, Role::User)
+        };
         let recent_assistant_intent = latest_message_text(&snapshot.messages, Role::Assistant);
         let turn_boundary = snapshot.last_turn_boundary_at.clone().unwrap_or_default();
 
@@ -216,6 +221,7 @@ impl PermissionBroker {
                 project_name: project_name.to_owned(),
                 cwd: cwd.to_owned(),
                 worktrees: worktrees.to_vec(),
+                untrusted_external_context,
                 latest_user_prompt: latest_user_prompt.clone(),
                 recent_assistant_intent: recent_assistant_intent.clone(),
                 permission: perm.clone(),
@@ -330,8 +336,12 @@ impl PermissionBroker {
         let cache_key = session_cache_key(&session_id, &turn_boundary, &key.fingerprint);
         let generation = lock(&self.inner).settings_generation;
 
-        // 1. Check short-lived session allow cache (On mode only; Shadow runs full eval).
-        if is_on && let Some(reason) = self.cached_allow(&cache_key) {
+        // 1. Check short-lived session allow cache (On mode only, never in
+        // untrusted external context; Shadow runs full eval).
+        if is_on
+            && !ctx.untrusted_external_context
+            && let Some(reason) = self.cached_allow(&cache_key)
+        {
             let app_clone = app.clone();
             let key_clone = key.clone();
             let summary = SummarySource::from_ctx(&ctx);
@@ -627,11 +637,13 @@ impl PermissionBroker {
                                     RequestState::ApprovedAuto { abort: Some(abort) },
                                 );
                             }
-                            app.auto_permissions.broker.store_cached_allow(
-                                &session_id,
-                                cache_key,
-                                reason.clone(),
-                            );
+                            if !ctx.untrusted_external_context {
+                                app.auto_permissions.broker.store_cached_allow(
+                                    &session_id,
+                                    cache_key,
+                                    reason.clone(),
+                                );
+                            }
                             let summary = SummarySource::from_ctx(&ctx);
                             Self::finish_auto_allow(
                                 app,
@@ -999,12 +1011,6 @@ impl PermissionBroker {
         guard.latest_fingerprint.clear();
     }
 
-    /// Current monotonic settings generation, incremented on every Auto mode
-    /// settings update so in-flight evaluations never authorize after a change.
-    pub(crate) fn settings_generation(&self) -> u64 {
-        lock(&self.inner).settings_generation
-    }
-
     pub fn approved_entries(&self, process_id: &str) -> Vec<AutoApprovedEntry> {
         lock(&self.inner)
             .approved_history
@@ -1111,7 +1117,7 @@ fn action_summary(ctx: &EvalContext, redactor: &Redactor) -> String {
 /// Loads current vault secret values (plus any stored Auto mode classifier API
 /// key) into a fresh [`Redactor`] and refreshes the broker's cached redactor.
 /// Returns `Err(())` if vault secrets cannot be loaded so callers fail closed.
-pub(crate) async fn fresh_redactor(app: &App) -> Result<Redactor, ()> {
+async fn fresh_redactor(app: &App) -> Result<Redactor, ()> {
     let mut known = app.secrets.known_values(&app.db).await.map_err(|_| ())?;
     if let Ok(Some(api_key)) = app.auto_permissions.read_stored_key(&app.db).await {
         known.push(api_key);
@@ -1142,23 +1148,23 @@ async fn insert_decision_redacted(
     insert_decision(&app.db, row).await
 }
 
-pub(crate) struct DecisionInsert {
-    pub id: String,
-    pub process_id: String,
-    pub session_id: Option<String>,
-    pub harness: String,
-    pub request_id: String,
-    pub mode: String,
-    pub decision: String,
-    pub reason: String,
-    pub source: String,
-    pub action_summary: String,
-    pub tool_kind: Option<String>,
-    pub latency_ms: Option<u64>,
-    pub probabilities_json: Option<String>,
+struct DecisionInsert {
+    id: String,
+    process_id: String,
+    session_id: Option<String>,
+    harness: String,
+    request_id: String,
+    mode: String,
+    decision: String,
+    reason: String,
+    source: String,
+    action_summary: String,
+    tool_kind: Option<String>,
+    latency_ms: Option<u64>,
+    probabilities_json: Option<String>,
 }
 
-pub(crate) async fn insert_decision(db: &Database, row: DecisionInsert) -> AppResult<()> {
+async fn insert_decision(db: &Database, row: DecisionInsert) -> AppResult<()> {
     let now = now_iso();
     sqlx::query(
         "insert into auto_permission_decisions (

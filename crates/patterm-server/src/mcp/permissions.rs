@@ -274,6 +274,68 @@ impl Approvals {
         self.wait(app, process_id, ask, args).await
     }
 
+    /// Asks the user (or Auto mode) to approve one concrete Patterm action
+    /// proposed while acting in untrusted external-event context (such as
+    /// `spawn_agent`, `spawn_process`, or `send_message`). Never offers
+    /// `Always allow` so external context cannot silently persist blanket
+    /// approval.
+    pub async fn ask_action(
+        &self,
+        app: &App,
+        process_id: &str,
+        ask: &ActionAsk<'_>,
+    ) -> Result<(), String> {
+        let id = format!("{APPROVAL_ID_PREFIX}{}", uuid::Uuid::new_v4());
+        let (decide, decision) = oneshot::channel();
+        let permission = Permission {
+            id: id.clone(),
+            action: ask.action.to_owned(),
+            tool_kind: Some(ask.tool_kind.to_owned()),
+            resources: ask.resources.to_vec(),
+            once: Some(true),
+            always: Some(false),
+            always_label: None,
+            once_label: Some(ask.once_label.to_owned()),
+            reject_label: Some("Deny".to_owned()),
+            detail: ask.detail.map(str::to_owned),
+            command: ask.command.map(str::to_owned),
+            cwd: ask.cwd.map(str::to_owned),
+            patch: None,
+            plan: None,
+            feedback: Some(true),
+            auto_reason: None,
+        };
+        lock(&self.pending).insert(
+            id.clone(),
+            Pending {
+                process_id: process_id.to_owned(),
+                server_key: PATTERM_SERVER.to_owned(),
+                server_name: PATTERM_SERVER.to_owned(),
+                tool_name: ask.tool_name.to_owned(),
+                destructive: false,
+                args: ask.args.clone(),
+                permission,
+                decide,
+            },
+        );
+        let _waiting = Waiting {
+            app,
+            approvals: self,
+            id,
+        };
+        changed(app.clone(), process_id.to_owned());
+        match decision.await {
+            Ok(Decision::Allow) => Ok(()),
+            Ok(Decision::Deny(Some(reason))) => {
+                Err(format!("User denied {}: {reason}", ask.action))
+            }
+            Ok(Decision::Deny(None)) => Err(format!("User denied {}.", ask.action)),
+            Ok(Decision::Cancelled) | Err(_) => {
+                Err(format!("Approval for {} was cancelled.", ask.action))
+            }
+        }
+    }
+
     /// Asks the user to approve creating a Psychoscript automation that uses
     /// `shell`, `fetch`, or an `ask`-policy MCP/Patterm tool, binding the
     /// approval view to the script source, input `args`, and working directory.
@@ -494,6 +556,19 @@ fn changed(app: App, process_id: String) {
     tokio::spawn(async move {
         app.agents.approvals_changed(&app, &process_id).await;
     });
+}
+
+/// One concrete Patterm action waiting on user or Auto mode approval.
+pub struct ActionAsk<'a> {
+    pub tool_name: &'a str,
+    pub tool_kind: &'a str,
+    pub action: &'a str,
+    pub once_label: &'a str,
+    pub detail: Option<&'a str>,
+    pub command: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+    pub resources: &'a [String],
+    pub args: Value,
 }
 
 /// One tool call waiting on the user, for its permission card.

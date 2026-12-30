@@ -24,13 +24,6 @@ impl Agents {
         let turn_kind = turn_kind.unwrap_or("turn");
         let mut payload = resolved.clone();
         payload.message_id = None;
-        let hash = if let Some(held_text) = payload.held_text.take() {
-            payload.text = held_text;
-            payload.auto_mcp_generation = None;
-            payload.hash()
-        } else {
-            hash.to_owned()
-        };
         let payload = serde_json::to_string(&payload).map_err(AppError::internal)?;
         sqlx::query(
             "insert into integrated_held_prompts (process_id, message_id, payload, payload_hash, turn_kind, created_at)
@@ -39,7 +32,7 @@ impl Agents {
         .bind(process_id)
         .bind(message_id)
         .bind(payload)
-        .bind(&hash)
+        .bind(hash)
         .bind(turn_kind)
         .bind(now_iso())
         .execute(app.db.write())

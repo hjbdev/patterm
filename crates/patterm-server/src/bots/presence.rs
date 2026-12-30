@@ -83,6 +83,73 @@ impl super::Bots {
         self.presence.is_user_turn(process_id)
     }
 
+    /// Marks `process_id` as acting on untrusted external MCP event context
+    /// until a direct user turn clears it, persisting across server restarts.
+    pub async fn mark_external_context(
+        &self,
+        db: &crate::database::Database,
+        bot_id: &str,
+        process_id: &str,
+    ) {
+        lock(&self.presence.external_context).insert(process_id.to_owned());
+        if let Err(error) =
+            crate::settings::store(db, &external_context_key(bot_id), process_id).await
+        {
+            tracing::warn!(%error, bot_id, process_id, "could not persist bot external-context flag");
+        }
+    }
+
+    /// Clears untrusted external-event context for `process_id` (for example
+    /// when a direct user turn is admitted).
+    pub async fn clear_external_context(
+        &self,
+        db: &crate::database::Database,
+        bot_id: Option<&str>,
+        process_id: &str,
+    ) {
+        lock(&self.presence.external_context).remove(process_id);
+        let resolved_bot = match bot_id {
+            Some(id) => Some(id.to_owned()),
+            None => self.bot_for(db, process_id).await.ok().flatten(),
+        };
+        if let Some(bot_id) = resolved_bot {
+            let key = external_context_key(&bot_id);
+            if let Ok(Some(stored)) = crate::settings::read_raw(db, &key).await
+                && stored.trim() == process_id
+            {
+                let _ = crate::settings::remove_raw(db, &key).await;
+            }
+        }
+    }
+
+    /// Returns whether `process_id` is currently acting in untrusted external
+    /// MCP event context (hydrating from SQLite after a server restart).
+    pub async fn has_external_context(
+        &self,
+        db: &crate::database::Database,
+        bot_id: Option<&str>,
+        process_id: &str,
+    ) -> bool {
+        if lock(&self.presence.external_context).contains(process_id) {
+            return true;
+        }
+        let resolved_bot = match bot_id {
+            Some(id) => Some(id.to_owned()),
+            None => self.bot_for(db, process_id).await.ok().flatten(),
+        };
+        let Some(bot_id) = resolved_bot else {
+            return false;
+        };
+        if let Ok(Some(stored)) =
+            crate::settings::read_raw(db, &external_context_key(&bot_id)).await
+            && stored.trim() == process_id
+        {
+            lock(&self.presence.external_context).insert(process_id.to_owned());
+            return true;
+        }
+        false
+    }
+
     /// What each bot's chat should show right now; see [`Tracker::current`].
     pub fn current_presence(&self, bot_id: &str) -> BotPresence {
         self.presence.current(bot_id)
@@ -95,6 +162,11 @@ pub struct Tracker {
     by_process: Mutex<HashMap<String, ProcessState>>,
     interrupted: Mutex<HashSet<String>>,
     auto_nudged: Mutex<HashSet<String>>,
+    external_context: Mutex<HashSet<String>>,
+}
+
+fn external_context_key(bot_id: &str) -> String {
+    format!("bot.external_context.v1:{bot_id}")
 }
 
 impl Tracker {
@@ -262,6 +334,7 @@ impl Tracker {
     /// Drops tracking for an exited process and clears any active indicator.
     pub fn forget(&self, app: &App, process_id: &str) {
         self.clear_turn_nudge(process_id);
+        lock(&self.external_context).remove(process_id);
         let clear_bot = {
             let mut guard = lock(&self.by_process);
             guard

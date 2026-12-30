@@ -375,6 +375,10 @@ impl Bots {
                     task_app.bots.voice.phase_changed.notify_waiters();
                     task_app
                         .bots
+                        .clear_external_context(&task_app.db, Some(&bot_id), &session.process_id)
+                        .await;
+                    task_app
+                        .bots
                         .start_voice_message(&task_app, &bot_id, &session.session_id, &call_id)
                         .await;
                     tokio::spawn(voice_guard(

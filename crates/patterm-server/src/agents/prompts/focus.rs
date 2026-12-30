@@ -111,10 +111,38 @@ impl Agents {
         } else {
             Command::Prompt(prompt)
         };
+        let has_external_event = dispatch.items.iter().any(|item| {
+            item.dedupe_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("mcp-event:"))
+        });
+        let was_external = if has_external_event {
+            let previous = app
+                .bots
+                .has_external_context(&app.db, Some(bot_id), process_id)
+                .await;
+            app.bots
+                .mark_external_context(&app.db, bot_id, process_id)
+                .await;
+            app.auto_permissions
+                .broker
+                .on_turn_boundary(&dispatch.session_id);
+            previous
+        } else {
+            false
+        };
         let result = app.harnesses.command(&dispatch.session_id, command).await;
         let outcome = self
             .settle_focus(app, bot_id, process_id, &dispatch, result)
             .await?;
+        if has_external_event
+            && !was_external
+            && matches!(&outcome, FocusOutcome::Busy(_) | FocusOutcome::Rejected(_))
+        {
+            app.bots
+                .clear_external_context(&app.db, Some(bot_id), process_id)
+                .await;
+        }
         if let FocusOutcome::Busy(_) | FocusOutcome::Rejected(_) = &outcome
             && let Some(finished) = finished
         {
