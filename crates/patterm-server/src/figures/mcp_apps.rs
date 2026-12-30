@@ -9,7 +9,8 @@
 
 use axum::http::StatusCode;
 use patterm_mcp_client::{
-    ExternalTool, Hub, MAX_APP_RESOURCE_BYTES, RawCallResult, ResourceCsp, ResourcePermissions,
+    Delivery, ExternalTool, Hub, MAX_APP_RESOURCE_BYTES, RawCallResult, ResourceCsp,
+    ResourcePermissions,
 };
 use patterm_protocol::figures::{
     McpAppCsp, McpAppPermissions, McpAppResourceReadRequest, McpAppResourceReadResponse,
@@ -37,13 +38,39 @@ pub struct CaptureInput<'a> {
     pub raw_result: &'a RawCallResult,
 }
 
+/// Deterministic digest of an MCP server's endpoint, transport, auth, and
+/// delivery configuration. Editing the server's URL, command, args, env,
+/// headers, auth, or delivery changes this revision so older app snapshots
+/// cannot follow the edited server into a different endpoint.
+fn server_config_revision(row: &servers::Row) -> String {
+    let body = json!({
+        "transport": row.transport,
+        "command": row.command,
+        "args": row.args,
+        "env": row.env,
+        "url": row.url,
+        "headers": row.headers,
+        "auth": row.auth,
+        "oauthClientId": row.oauth_client_id,
+        "oauthClientSecret": row.oauth_client_secret,
+        "oauthScopes": row.oauth_scopes,
+        "delivery": row.delivery,
+    });
+    hex::encode(Sha256::digest(js_json(&body)))
+}
+
 /// Fetches the tool's `ui://` HTML resource, stores an immutable snapshot in
 /// `mcp_app_figures`, and returns `(figure_id, sha256)`.
-pub async fn capture(
-    db: &Database,
-    hub: &Hub,
-    input: CaptureInput<'_>,
-) -> AppResult<(String, String)> {
+pub async fn capture(app: &App, hub: &Hub, input: CaptureInput<'_>) -> AppResult<(String, String)> {
+    let server = servers::get(app, input.server_id).await?;
+    let config = server.config();
+    if !config.enabled || config.delivery != Delivery::Codemode {
+        return Err(AppError::http(
+            StatusCode::FORBIDDEN,
+            format!("MCP server {} is not enabled for code mode", server.name),
+        ));
+    }
+    let server_revision = server_config_revision(&server);
     let resource = hub
         .read_ui_resource(input.server_id, input.resource_uri)
         .await
@@ -59,6 +86,7 @@ pub async fn capture(
     // captures deduplicate cleanly by sha256.
     let hash_body = json!({
         "serverId": input.server_id,
+        "serverRevision": server_revision,
         "serverName": input.server_name,
         "toolName": input.tool.name,
         "toolDescription": input.tool.description,
@@ -77,6 +105,7 @@ pub async fn capture(
     let stored = StoredMcpAppFigure {
         sha256: sha256.clone(),
         server_id: input.server_id.to_owned(),
+        server_revision: Some(server_revision),
         server_name: input.server_name.to_owned(),
         tool_name: input.tool.name.clone(),
         tool_description: input.tool.description.clone(),
@@ -97,7 +126,7 @@ pub async fn capture(
     .bind(&sha256)
     .bind(&payload)
     .bind(&created_at)
-    .execute(db.write())
+    .execute(app.db.write())
     .await?;
 
     let id = format!("app_{}", hex::encode(rand::random::<[u8; 3]>()));
@@ -117,11 +146,52 @@ pub async fn stored(db: &Database, sha256: &str) -> AppResult<Option<StoredMcpAp
     Ok(payload.and_then(|json| serde_json::from_str::<StoredMcpAppFigure>(&json).ok()))
 }
 
+/// Resolves a stored app's originating MCP server and verifies it is still
+/// enabled for code mode at the exact configuration revision captured with the
+/// snapshot. Stale snapshots remain readable via `GET /api/mcp-apps/{sha256}`
+/// with their live bridge disabled.
+async fn require_live_server(app: &App, figure: &StoredMcpAppFigure) -> AppResult<servers::Row> {
+    let server = servers::get(app, &figure.server_id).await.map_err(|_| {
+        AppError::http(
+            StatusCode::FORBIDDEN,
+            format!("MCP server {} is no longer configured", figure.server_name),
+        )
+    })?;
+    let config = server.config();
+    if !config.enabled {
+        return Err(AppError::http(
+            StatusCode::FORBIDDEN,
+            format!("MCP server {} is disabled", server.name),
+        ));
+    }
+    if config.delivery != Delivery::Codemode {
+        return Err(AppError::http(
+            StatusCode::FORBIDDEN,
+            format!(
+                "MCP server {} is no longer configured for code mode",
+                server.name
+            ),
+        ));
+    }
+    let current_revision = server_config_revision(&server);
+    if figure.server_revision.as_deref() != Some(current_revision.as_str()) {
+        return Err(AppError::http(
+            StatusCode::FORBIDDEN,
+            format!(
+                "MCP server {} configuration changed since this app was captured; re-run the tool to use the updated server.",
+                server.name
+            ),
+        ));
+    }
+    Ok(server)
+}
+
 /// Executes a tool call initiated by an MCP App view (`tools/call`).
 ///
 /// Security invariants:
-/// 1. Strictly pinned to the stored app's originating `server_id`.
-/// 2. Server must exist and still be enabled.
+/// 1. Strictly pinned to the stored app's originating `server_id` and captured
+///    server configuration revision.
+/// 2. Server must still exist, be enabled, and use code-mode delivery.
 /// 3. Target tool's `_meta.ui.visibility` must permit `"app"` callers.
 /// 4. Patterm's owner `McpToolPolicy` is enforced (`Deny` refused, `Ask`
 ///    requires explicit host confirmation via `confirmed: true`).
@@ -146,18 +216,7 @@ pub async fn call_app_tool(
     if tool_name.is_empty() || tool_name.len() > 256 {
         return Err(AppError::refused("Tool name must be 1 to 256 characters"));
     }
-    let server = servers::get(app, &figure.server_id).await.map_err(|_| {
-        AppError::http(
-            StatusCode::FORBIDDEN,
-            format!("MCP server {} is no longer configured", figure.server_name),
-        )
-    })?;
-    if !server.config().enabled {
-        return Err(AppError::http(
-            StatusCode::FORBIDDEN,
-            format!("MCP server {} is disabled", server.name),
-        ));
-    }
+    let server = require_live_server(app, &figure).await?;
     let hub = app.external.get()?.hub.clone();
     let prepared = hub
         .prepare_call(&server.id, tool_name)
@@ -244,18 +303,7 @@ pub async fn read_app_resource(
     if uri.is_empty() || uri.len() > 2048 || uri.chars().any(char::is_whitespace) {
         return Err(AppError::refused("Invalid resource URI"));
     }
-    let server = servers::get(app, &figure.server_id).await.map_err(|_| {
-        AppError::http(
-            StatusCode::FORBIDDEN,
-            format!("MCP server {} is no longer configured", figure.server_name),
-        )
-    })?;
-    if !server.config().enabled {
-        return Err(AppError::http(
-            StatusCode::FORBIDDEN,
-            format!("MCP server {} is disabled", server.name),
-        ));
-    }
+    let server = require_live_server(app, &figure).await?;
     let hub = app.external.get()?.hub.clone();
     let contents = hub
         .read_resource(&server.id, uri)

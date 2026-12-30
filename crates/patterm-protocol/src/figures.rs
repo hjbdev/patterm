@@ -186,6 +186,8 @@ pub struct McpAppPermissions {
 pub struct StoredMcpAppFigure {
     pub sha256: String,
     pub server_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_revision: Option<String>,
     pub server_name: String,
     pub tool_name: String,
     #[serde(default)]

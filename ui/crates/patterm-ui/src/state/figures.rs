@@ -450,7 +450,7 @@ impl AppState {
     /// latest row winning.
     pub(crate) fn figure_registry(&self) -> HashMap<String, FigureDef> {
         let mut out = HashMap::new();
-        for row in self.conversation.older.rows.iter().chain(self.messages.iter()) {
+        for row in self.conversation.older.rows.iter().chain(self.transcript_rows()) {
             if let Some(id) = &row.html_figure_id {
                 out.remove(id);
             }
@@ -731,22 +731,47 @@ impl AppState {
             && self.gallery.selected.is_none()
     }
 
+    fn active_mcp_app_slot_keys(&self) -> std::collections::HashSet<String> {
+        let registry = self.figure_registry();
+        let mut placed = std::collections::HashSet::new();
+        let mut keys = std::collections::HashSet::new();
+        let rows = self.conversation.older.rows.iter().chain(self.transcript_rows());
+        for row in rows.clone() {
+            if row.role == patterm_protocol::conversation::Role::Assistant
+                && row.text.contains("[patterm_figure:")
+            {
+                let mut figure_index = 0usize;
+                for part in crate::views::figures::split_figure_tokens(&row.text) {
+                    if let crate::views::figures::ReplyFigurePart::Figure { id } = part {
+                        if matches!(registry.get(&id), Some(FigureDef::McpApp { .. })) {
+                            keys.insert(format!("figure-{id}-{figure_index}"));
+                        }
+                        placed.insert(id);
+                        figure_index += 1;
+                    }
+                }
+            }
+        }
+        for row in rows {
+            for entry in &row.execute_figures {
+                if entry.kind == FigureKind::McpApp && !placed.contains(&entry.id) {
+                    keys.insert(format!("mcp-app-{}", entry.id));
+                }
+            }
+        }
+        keys
+    }
+
     fn mcp_app_sync_web_overlays(&self) {
         let visible = self.mcp_apps_visible_for_web();
-        let active_shas: std::collections::HashSet<&str> = self
-            .messages
-            .iter()
-            .flat_map(|row| row.execute_figures.iter())
-            .filter(|stored| stored.kind == FigureKind::McpApp)
-            .map(|stored| local_hash(&stored.sha256))
-            .collect();
+        let active_keys = self.active_mcp_app_slot_keys();
         let (viewport, slots) = {
             let mut inner = self.figures.inner.borrow_mut();
             let fullscreen_key = inner.mcp_app_fullscreen.clone();
-            inner.mcp_app_slots.retain(|key, slot| {
+            inner.mcp_app_slots.retain(|key, _| {
                 let source_open = self.expanded_rows.contains(&format!("{key}:source"));
                 fullscreen_key.as_deref() == Some(key.as_str())
-                    || (!source_open && active_shas.contains(local_hash(&slot.sha256)))
+                    || (!source_open && active_keys.contains(key))
             });
             let slots: Vec<WebAppSlot> = inner
                 .mcp_app_slots
@@ -1557,7 +1582,9 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
         };
 
         // Registered web overlay slots must survive idle figures_poll ticks
-        // while the MCP App remains in the conversation, and drop once Source opens.
+        // while the MCP App remains in the conversation, deduplicate when a
+        // reply places the token, survive when loaded in older.rows, and drop
+        // once Source opens.
         s.messages.push(ChatRow {
             id: "exec_slot".into(),
             role: patterm_protocol::conversation::Role::Assistant,
@@ -1569,22 +1596,71 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             }],
             ..ChatRow::default()
         });
-        s.mcp_app_register_slot("slot_1".into(), ready_fig, [10.0, 20.0, 600.0, 320.0]);
+        s.mcp_app_register_slot(
+            "mcp-app-app_slot".into(),
+            ready_fig.clone(),
+            [10.0, 20.0, 600.0, 320.0],
+        );
         let mut tx = rune::Tx::default();
         for _ in 0..10 {
             s.figures_poll(0.0, &mut tx);
         }
         assert!(
-            s.figures.inner.borrow().mcp_app_slots.contains_key("slot_1"),
+            s.figures.inner.borrow().mcp_app_slots.contains_key("mcp-app-app_slot"),
             "idle polls must not evict an active MCP App web overlay slot"
         );
-        s.expanded_rows.insert("slot_1:source".into());
+        // Once an assistant reply places `[patterm_figure:app_slot]`, the
+        // automatic `mcp-app-app_slot` slot is evicted while the placed
+        // `figure-app_slot-0` slot is kept.
+        s.messages.push(ChatRow {
+            id: "reply_place".into(),
+            role: patterm_protocol::conversation::Role::Assistant,
+            kind: patterm_protocol::conversation::MessageKind::Text,
+            text: "Placed:\n\n[patterm_figure:app_slot]\n".into(),
+            ..ChatRow::default()
+        });
+        s.mcp_app_register_slot(
+            "figure-app_slot-0".into(),
+            ready_fig.clone(),
+            [10.0, 40.0, 600.0, 320.0],
+        );
         s.figures_poll(0.0, &mut tx);
         assert!(
-            !s.figures.inner.borrow().mcp_app_slots.contains_key("slot_1"),
+            !s.figures.inner.borrow().mcp_app_slots.contains_key("mcp-app-app_slot"),
+            "placing the figure token must drop the automatic overlay slot"
+        );
+        assert!(
+            s.figures.inner.borrow().mcp_app_slots.contains_key("figure-app_slot-0"),
+            "placed MCP App overlay slot must remain active"
+        );
+        // Opening Source drops the placed overlay slot.
+        s.expanded_rows.insert("figure-app_slot-0:source".into());
+        s.figures_poll(0.0, &mut tx);
+        assert!(
+            !s.figures.inner.borrow().mcp_app_slots.contains_key("figure-app_slot-0"),
             "opening Source must drop the inline web overlay slot"
         );
-        s.expanded_rows.remove("slot_1:source");
+        s.expanded_rows.remove("figure-app_slot-0:source");
+
+        // Earlier-page MCP Apps stored in `conversation.older.rows` stay active.
+        let older_hash = "b".repeat(64);
+        s.conversation.older.rows.push(ChatRow {
+            id: "exec_older".into(),
+            role: patterm_protocol::conversation::Role::Assistant,
+            kind: patterm_protocol::conversation::MessageKind::Tool,
+            execute_figures: vec![crate::state::types::FigureStoredRef {
+                id: "app_older".into(),
+                sha256: older_hash,
+                kind: FigureKind::McpApp,
+            }],
+            ..ChatRow::default()
+        });
+        s.mcp_app_register_slot("mcp-app-app_older".into(), ready_fig, [10.0, 10.0, 600.0, 320.0]);
+        s.figures_poll(0.0, &mut tx);
+        assert!(
+            s.figures.inner.borrow().mcp_app_slots.contains_key("mcp-app-app_older"),
+            "MCP App loaded in conversation.older.rows must remain active"
+        );
 
         // Height clamping and fullscreen toggle.
         s.mcp_app_set_height("slot_1", 20.0);

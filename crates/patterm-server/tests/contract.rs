@@ -14111,8 +14111,103 @@ async fn mcp_apps_capture_isolation_and_pinned_bridge_work_alongside_native_figu
     assert_eq!(native["result"]["ok"], true, "{native}");
     assert_eq!(native["result"]["ref"], "[patterm_figure:native_ok]");
 
-    // 8. Turning Figures off stops new MCP App captures and blocks live bridge
-    //    calls while keeping already-captured snapshots readable.
+    // 8. Unknown-tool suggestions must never reveal app-only tool names to the model.
+    let unknown_suggest = mcp_request(
+        &socket,
+        &json!({
+            "tool": "execute",
+            "identity": "identity-orch",
+            "args": { "code": "return await charts.refresh({});" }
+        }),
+    )
+    .await;
+    assert_eq!(unknown_suggest["result"]["ok"], false, "{unknown_suggest}");
+    let suggestions_json = unknown_suggest["result"]["error"]["suggestions"].to_string();
+    assert!(
+        !suggestions_json.contains("app_refresh"),
+        "app-only tool must not leak into model error suggestions: {unknown_suggest}"
+    );
+
+    // 9. Editing the server's endpoint or switching delivery to Direct disables
+    //    live bridge calls on previously captured snapshots while keeping the
+    //    stored snapshot readable.
+    app.post("/api/mcp-servers")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({
+            "id": server_id,
+            "name": "charts",
+            "transport": "http",
+            "url": format!("{base}/mcp?env=prod"),
+            "headers": {},
+            "auth": "none",
+            "enabled": true,
+            "delivery": "codemode"
+        }))
+        .await
+        .assert_ok();
+    let stale_tool = app
+        .post(format!("/api/mcp-apps/{sha}/tools/call"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "app_refresh", "arguments": {}, "confirmed": false }))
+        .await;
+    assert_eq!(stale_tool.status(), StatusCode::FORBIDDEN);
+    let stale_res = app
+        .post(format!("/api/mcp-apps/{sha}/resources/read"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "uri": "ui://charts/data" }))
+        .await;
+    assert_eq!(stale_res.status(), StatusCode::FORBIDDEN);
+    app.get(format!("/api/mcp-apps/{sha}"))
+        .header("host", HOST)
+        .await
+        .assert_ok();
+
+    // Switching to Direct delivery also refuses live bridge calls.
+    app.post("/api/mcp-servers")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({
+            "id": server_id,
+            "name": "charts",
+            "transport": "http",
+            "url": format!("{base}/mcp"),
+            "headers": {},
+            "auth": "none",
+            "enabled": true,
+            "delivery": "direct"
+        }))
+        .await
+        .assert_ok();
+    let direct_tool = app
+        .post(format!("/api/mcp-apps/{sha}/tools/call"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "app_refresh", "arguments": {}, "confirmed": false }))
+        .await;
+    assert_eq!(direct_tool.status(), StatusCode::FORBIDDEN);
+
+    // Restore original server config so the Figures-off check tests that path independently.
+    app.post("/api/mcp-servers")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({
+            "id": server_id,
+            "name": "charts",
+            "transport": "http",
+            "url": format!("{base}/mcp"),
+            "headers": {},
+            "auth": "none",
+            "enabled": true,
+            "delivery": "codemode"
+        }))
+        .await
+        .assert_ok();
+
+    // 10. Turning Figures off stops new MCP App captures and blocks live bridge
+    //     calls while keeping already-captured snapshots readable.
     app.put("/api/settings/figures")
         .header("host", HOST)
         .header("origin", ORIGIN)

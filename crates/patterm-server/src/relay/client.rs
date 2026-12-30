@@ -168,14 +168,30 @@ fn client_timeout(method: &str, path: &str) -> std::time::Duration {
     }
 }
 
+/// MCP App routes carry opaque snapshots, tool arguments, and resource URIs:
+/// route strictly by the explicit `host` parameter / path segment and never
+/// rewrite IDs inside request or response JSON.
+fn is_mcp_app_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/mcp-apps/{sha256}"
+            | "/api/mcp-apps/{sha256}/tools/call"
+            | "/api/mcp-apps/{sha256}/resources/read"
+    )
+}
+
 fn client_reply(view: &View, path: &str, reply: Value) -> Value {
-    // Native pages and their examples contain arbitrary, schema-validated
-    // JSON. Even fields named project_id or sha256 belong to the figure.
+    // Native pages, MCP App snapshots/bridge replies, and their examples
+    // contain arbitrary, schema-validated JSON. Even fields named project_id or
+    // sha256 belong to the figure or MCP payload.
     match path {
         "/api/native-figures/{sha256}"
         | "/api/native-figure-templates/page"
         | "/api/native-figure-templates/example"
-        | "/api/settings/native-figure-templates" => reply,
+        | "/api/settings/native-figure-templates"
+        | "/api/mcp-apps/{sha256}"
+        | "/api/mcp-apps/{sha256}/tools/call"
+        | "/api/mcp-apps/{sha256}/resources/read" => reply,
         // Integrated payloads use typed transforms: native row IDs and
         // harness payloads are opaque, while the owning process and stored
         // transcript image hashes are qualified.
@@ -306,7 +322,9 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
         } else {
             serde_json::from_slice(&bytes).ok()
         };
-        if let Some(parsed) = &parsed {
+        if !is_mcp_app_route(route.path)
+            && let Some(parsed) = &parsed
+        {
             ids::prefixes(parsed, &mut found);
         }
         (parsed, Body::from(bytes))
@@ -343,7 +361,11 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
         "query": view.unqualify(Value::Object(query)),
     });
     if let Some(body) = body {
-        params["body"] = view.unqualify(body);
+        params["body"] = if is_mcp_app_route(route.path) {
+            body
+        } else {
+            view.unqualify(body)
+        };
     }
     let timeout = client_timeout(route.method, route.path);
     let reply = {
@@ -1849,6 +1871,52 @@ mod tests {
     fn a_paired_bot_path_names_its_host() {
         assert!(is_record_segment("bot"));
         assert!(!is_record_segment("bots"));
+    }
+
+    #[test]
+    fn mcp_app_routes_keep_snapshot_sha_and_bridge_payloads_opaque() {
+        let view = View {
+            peer: "workstation".to_owned(),
+            me: "laptop".to_owned(),
+            links: Vec::new(),
+        };
+        let sha = "a".repeat(64);
+        let snapshot = json!({
+            "sha256": sha,
+            "serverId": "mcpsrv_1",
+            "toolResult": { "structuredContent": { "sha256": sha, "project_id": "proj_1" } }
+        });
+        assert_eq!(
+            client_reply(&view, "/api/mcp-apps/{sha256}", snapshot.clone()),
+            snapshot
+        );
+        let call_reply = json!({
+            "status": "ok",
+            "result": { "structuredContent": { "id": "item_1", "sha256": sha } }
+        });
+        assert_eq!(
+            client_reply(
+                &view,
+                "/api/mcp-apps/{sha256}/tools/call",
+                call_reply.clone()
+            ),
+            call_reply
+        );
+        let read_reply = json!({
+            "contents": [{ "uri": "ui://charts/data", "text": "ok" }]
+        });
+        assert_eq!(
+            client_reply(
+                &view,
+                "/api/mcp-apps/{sha256}/resources/read",
+                read_reply.clone()
+            ),
+            read_reply
+        );
+        assert!(is_mcp_app_route("/api/mcp-apps/{sha256}"));
+        assert!(is_mcp_app_route("/api/mcp-apps/{sha256}/tools/call"));
+        assert!(is_mcp_app_route("/api/mcp-apps/{sha256}/resources/read"));
+        assert!(!is_mcp_app_route("/api/agents/{process}/conversation"));
     }
 
     #[test]

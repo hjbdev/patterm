@@ -61,6 +61,24 @@ const mounted = new Map();
 const messageWaiters = new Map();
 let nextMessageToken = 1;
 let lastPayload = '';
+let tearingDown = 0;
+let layerShouldShow = false;
+
+function refreshLayerVisibility() {
+  if (!layer) return;
+  if (layerShouldShow) {
+    layer.style.display = 'block';
+    layer.style.visibility = 'visible';
+  } else if (tearingDown > 0) {
+    // Keep the container attached while iframes finish bounded
+    // `ui/resource-teardown`, hidden from layout/pointer events.
+    layer.style.display = 'block';
+    layer.style.visibility = 'hidden';
+  } else {
+    layer.style.display = 'none';
+    layer.style.visibility = 'visible';
+  }
+}
 
 function ensureHostModule() {
   if (window.__pattermMcpApp) return Promise.resolve(window.__pattermMcpApp);
@@ -170,7 +188,8 @@ export function pattermMcpAppClear() {
   mounted.clear();
   for (const [, resolve] of messageWaiters) resolve(false);
   messageWaiters.clear();
-  if (layer) layer.style.display = 'none';
+  layerShouldShow = false;
+  refreshLayerVisibility();
   if (fsOverlay) fsOverlay.style.display = 'none';
 }
 
@@ -189,7 +208,8 @@ export function pattermMcpAppSync(json) {
   }
 
   if (!payload.visible || payload.slots.length === 0) {
-    layer.style.display = 'none';
+    layerShouldShow = false;
+    refreshLayerVisibility();
     fsOverlay.style.display = 'none';
     return;
   }
@@ -202,26 +222,28 @@ export function pattermMcpAppSync(json) {
     fsExitBtn.onclick = () => callbacks && callbacks.onDisplayMode(fsSlot.key, false);
     // Keep mounted iframes inside `layer` so entering/exiting fullscreen
     // never reparents or reloads the iframe.
-    layer.style.display = 'block';
+    layerShouldShow = true;
     layer.style.left = '0px';
     layer.style.top = '44px';
     layer.style.width = '100vw';
     layer.style.height = 'calc(100vh - 44px)';
     layer.style.zIndex = '41';
     layer.style.background = '#09090b';
+    refreshLayerVisibility();
   } else {
     fsOverlay.style.display = 'none';
     layer.style.zIndex = '20';
     layer.style.background = 'transparent';
     if (vp && vp[2] > 1 && vp[3] > 1) {
-      layer.style.display = 'block';
+      layerShouldShow = true;
       layer.style.left = `${vp[0]}px`;
       layer.style.top = `${vp[1]}px`;
       layer.style.width = `${vp[2]}px`;
       layer.style.height = `${vp[3]}px`;
     } else {
-      layer.style.display = 'none';
+      layerShouldShow = false;
     }
+    refreshLayerVisibility();
   }
 
   for (const slot of payload.slots) {
@@ -244,9 +266,23 @@ export function pattermMcpAppSync(json) {
         handle: null,
         destroyed: false,
         destroy() {
+          if (this.destroyed) return;
           this.destroyed = true;
-          if (this.handle) this.handle.destroy();
-          this.box.remove();
+          this.box.style.visibility = 'hidden';
+          this.box.style.pointerEvents = 'none';
+          const b = this.box;
+          const h = this.handle;
+          if (h) {
+            tearingDown += 1;
+            refreshLayerVisibility();
+            Promise.resolve(h.destroy()).finally(() => {
+              b.remove();
+              tearingDown = Math.max(0, tearingDown - 1);
+              refreshLayerVisibility();
+            });
+          } else {
+            b.remove();
+          }
         },
       };
       mounted.set(slot.key, entry);

@@ -1128,7 +1128,7 @@ async fn run_external(
             && crate::figures::enabled(&app.db).await.unwrap_or(false)
         {
             match crate::figures::mcp_apps::capture(
-                &app.db,
+                app,
                 hub,
                 crate::figures::mcp_apps::CaptureInput {
                     server_id: &entry.id,

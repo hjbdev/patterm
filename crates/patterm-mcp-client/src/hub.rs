@@ -375,7 +375,15 @@ impl Hub {
         };
         Ok(PreparedCall {
             tool: tools.iter().find(|tool| tool.name == tool_name).cloned(),
-            available: tools.iter().map(|tool| tool.name.clone()).collect(),
+            available: tools
+                .iter()
+                .filter(|tool| {
+                    tool.ui
+                        .as_ref()
+                        .is_none_or(crate::ToolUiMeta::visible_to_model)
+                })
+                .map(|tool| tool.name.clone())
+                .collect(),
             connection: entry,
         })
     }
