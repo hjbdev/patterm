@@ -178,7 +178,7 @@ Closing the browser stops nothing; agents, processes, timers and imports keep
 running. See [Linux server](https://patterm.com/docs/linux-server) and
 [Browser and phone access](https://patterm.com/docs/browser-and-phone).
 
-Patterm also runs on macOS (Apple silicon and Intel) and Windows 10 or 11, as an
+Patterm also runs on macOS (Apple silicon) and Windows 10 or 11, as an
 experiment: it hasn't had hands-on testing with agent CLIs there yet. The same
 background service starts when you sign in, and the Rune app opens it. On macOS:
 

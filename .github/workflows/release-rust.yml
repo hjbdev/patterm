@@ -41,7 +41,7 @@ jobs:
         run: |
           (cd release && sha256sum -c ./*.sha256)
           node scripts/release/manifest.mjs "$VERSION" "$GITHUB_SHA" release/*.sha256 | tee release/manifest.json
-          for key in linux-x64 linux-arm64 macos-rust-x64 macos-rust-arm64 windows-rust-x64; do grep -q "\"$key\"" release/manifest.json; done
+          for key in linux-x64 linux-arm64 macos-rust-arm64 windows-rust-x64; do grep -q "\"$key\"" release/manifest.json; done
           test -s release/install-rust.sh
           test -s release/install-macos.sh
           test -s release/install.ps1

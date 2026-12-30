@@ -531,6 +531,7 @@ pub(crate) fn phone_tabs_shown(s: &AppState) -> bool {
             | Tab::Figure
             | Tab::Settings
             | Tab::Usage
+            | Tab::Sandboxes
             | Tab::Routines
             | Tab::Feed
     )
@@ -2104,6 +2105,25 @@ fn context_section(s: &AppState) -> El {
         .child(library_row("ctx-open-usage", &icons::GAUGE, "Usage", 15.0, 0, |st| {
             st.open_mobile_tab(Tab::Usage)
         }))
+        .child(library_row(
+            "ctx-open-sandboxes",
+            &icons::CUBE,
+            "Sandboxes",
+            15.0,
+            s.sessions
+                .iter()
+                .filter(|sess| {
+                    sess.sandbox.as_ref().is_some_and(|sb| {
+                        matches!(
+                            sb.state,
+                            patterm_protocol::sandboxes::SandboxState::Provisioning
+                                | patterm_protocol::sandboxes::SandboxState::Ready
+                        )
+                    })
+                })
+                .count(),
+            |st| st.open_mobile_tab(Tab::Sandboxes),
+        ))
         .child(library_row(
             "ctx-open-settings",
             &icons::SETTINGS,

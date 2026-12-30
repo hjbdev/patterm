@@ -31,17 +31,13 @@ jobs:
       windows_ui: ${{ steps.changes.outputs.windows_ui }}
       macos_server: ${{ steps.changes.outputs.macos_server }}
       macos_ui: ${{ steps.changes.outputs.macos_ui }}
-      macos_rust: ${{ steps.changes.outputs.macos_rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2 # A pull request's merge commit and its base.
       - id: changes
         run: |
-          arm='{"arch":"arm64","runner":"macos-15"}'
-          intel='{"arch":"x64","runner":"macos-15-intel"}'
           rust_server=true rust_ui=true windows_rust=true windows_ui=true macos_server=true macos_ui=true
-          macos_rust="[$arm,$intel]"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
             printf '%s\n' "$files"
@@ -61,12 +57,6 @@ jobs:
             if changed '^(crates/(patterm-platform|patterm-service|patterm-terminal|patterm-mcp-shim|patterm-host)/|crates/patterm-server/(Cargo\.toml|src/(hosts|service|shell_environment|updates))|Cargo\.(toml|lock)$|deploy/|\.github/|scripts/ci/|scripts/release/(.*macos|manifest\.mjs|minisign\.pub)|public/icons/icon-512\.png$)'; then macos_server=true; fi
             macos_ui=false
             if changed '^(ui/Cargo\.(toml|lock)$|ui/crates/patterm-ui/(Cargo\.toml|src/(lib|desktop|main|voice)\.rs|src/state/settings/notifications)|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then macos_ui=true; fi
-            if $macos_server || $macos_ui; then
-              # Intel runners are slow and scarce: main, releases and changes to the Mac build only.
-              changed '^(\.github/|scripts/release/.*macos)' || macos_rust="[$arm]"
-            else
-              macos_rust='[]'
-            fi
           fi
           printf '%s\n' \
             "rust_server=$rust_server" \
@@ -74,8 +64,7 @@ jobs:
             "windows_rust=$windows_rust" \
             "windows_ui=$windows_ui" \
             "macos_server=$macos_server" \
-            "macos_ui=$macos_ui" \
-            "macos_rust=$macos_rust" | tee -a "$GITHUB_OUTPUT"
+            "macos_ui=$macos_ui" | tee -a "$GITHUB_OUTPUT"
 
   # The installers, the browser app's files and the licence notices.
   scripts:
@@ -430,12 +419,8 @@ jobs:
   check-macos-rust:
     # The Rust server, native Rune desktop app, and launchd install/update on macOS.
     needs: changes
-    if: needs.changes.outputs.macos_rust != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.changes.outputs.macos_rust) }}
-    runs-on: ${{ matrix.runner }}
+    if: needs.changes.outputs.macos_server == 'true' || needs.changes.outputs.macos_ui == 'true'
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -451,7 +436,7 @@ jobs:
         with:
           name: macos-server
           rust-version: ${{ env.RUST_VERSION }}
-          components: ${{ matrix.arch == 'arm64' && 'clippy' || '' }}
+          components: clippy
           cargo-home-scope: all
       - id: ui-cache
         if: needs.changes.outputs.macos_ui == 'true'
@@ -463,10 +448,9 @@ jobs:
           cargo-home-scope: all
           restore-cargo-home: ${{ needs.changes.outputs.macos_server != 'true' }}
       # Linux rust-server-lint/test covers the full cross-platform workspace.
-      # Here arm64 lints macOS platform crates on PRs and all macOS-cfg server crates on main
-      # (x64 shares the same cfg(macos) code).
+      # Here arm64 lints macOS platform crates on PRs and all macOS-cfg server crates on main.
       - name: Lint macOS crates
-        if: needs.changes.outputs.macos_server == 'true' && matrix.arch == 'arm64'
+        if: needs.changes.outputs.macos_server == 'true'
         run: |
           if [[ "$GITHUB_REF" == 'refs/heads/main' ]]; then
             cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-sandbox -p patterm-server -p patterm-terminal -- -D warnings
@@ -509,7 +493,7 @@ jobs:
         with:
           cache-hit: ${{ steps.server-cache.outputs.cache-hit }}
           key: ${{ steps.server-cache.outputs.cache-primary-key }}
-          save-cargo-home: ${{ matrix.arch == 'arm64' }}
+          save-cargo-home: 'true'
           cargo-home-hit: ${{ steps.server-cache.outputs.cargo-home-hit }}
           cargo-home-key: ${{ steps.server-cache.outputs.cargo-home-key }}
       - if: needs.changes.outputs.macos_ui == 'true'

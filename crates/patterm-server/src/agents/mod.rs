@@ -1321,20 +1321,18 @@ impl Agents {
         if let Ok(Some(sandbox)) =
             crate::sandboxes::store::find_row_by_process(&app.db, process_id).await
         {
-            if sandbox.state == "provisioning" {
-                let _send_guard = self.hold_send_chain(process_id).await;
-                let _ = crate::sandboxes::store::close_admission_and_archive_prompts(
+            // Provisioning holds this lock from publishing Ready through track().
+            // Even a Ready row can still be waiting for its harness subscription.
+            let _send_guard = self.hold_send_chain(process_id).await;
+            if sandbox.state == "provisioning"
+                && crate::sandboxes::store::mark_cancelling_cas(&app.db, &sandbox.id).await?
+            {
+                let _ = crate::sandboxes::store::archive_and_clear_held_prompts(
                     &app.db,
                     &sandbox.id,
                     process_id,
-                    patterm_protocol::sandboxes::SandboxState::Cancelling,
-                    patterm_protocol::sandboxes::SandboxPhase::Cancelling,
-                    "Cancelling provisioning and cleaning up sandbox",
-                    None,
-                    sandbox.sprite_created == 0,
                 )
                 .await;
-                drop(_send_guard);
                 app.sandboxes.trigger_cancel(&sandbox.id);
             }
             app.sandboxes.close_bridge(&sandbox.id);

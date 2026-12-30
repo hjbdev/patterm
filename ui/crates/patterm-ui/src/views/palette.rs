@@ -62,6 +62,7 @@ fn glyph_icon(glyph: &PaletteGlyph) -> Option<&'static Icon> {
         PaletteGlyph::Settings => &icons::SETTINGS,
         PaletteGlyph::Feed => &icons::ACTIVITY,
         PaletteGlyph::Usage => &icons::GAUGE,
+        PaletteGlyph::Sandboxes => &icons::CUBE,
         PaletteGlyph::Routines => &icons::CALENDAR_CLOCK,
         PaletteGlyph::Timer => &icons::TIMER,
         PaletteGlyph::Restart => &icons::ROTATE_CW,
