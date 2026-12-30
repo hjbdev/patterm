@@ -663,6 +663,11 @@ impl Agents {
         snapshot: bool,
         preserve_attention: bool,
     ) -> AppResult<()> {
+        if matches!(activity, "idle" | "error") {
+            app.bots
+                .finish_pending_external_clear(&app.db, process_id)
+                .await;
+        }
         let previous: Option<String> = sqlx::query_scalar(
             "select activity from processes where id = ? and status = 'running' and activity != ?",
         )
@@ -695,11 +700,6 @@ impl Agents {
         .await?;
         if changed.rows_affected() == 0 {
             return Ok(());
-        }
-        if matches!(activity, "idle" | "error") {
-            app.bots
-                .finish_pending_external_clear(&app.db, process_id)
-                .await;
         }
         events::data_changed(app, &[ChangeTopic::Workbench]).await;
         events::dispatch(

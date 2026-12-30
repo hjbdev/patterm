@@ -3068,6 +3068,25 @@ async fn setup_live_assistant(
     (call, "process_assistant".to_owned())
 }
 
+async fn wait_for_activity(app: &App, process_id: &str, expected: &str) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let activity: Option<String> =
+                sqlx::query_scalar("select activity from processes where id = ?")
+                    .bind(process_id)
+                    .fetch_optional(app.db.read())
+                    .await
+                    .expect("read activity");
+            if activity.as_deref() == Some(expected) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("activity for {process_id} should settle to {expected}"));
+}
+
 async fn wait_for_pending_approval(app: &App, process_id: &str) -> String {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -3753,9 +3772,14 @@ async fn external_mcp_event_preserves_focus_user_flows_and_project_scope() {
         .await
         .expect("reject");
     assert!(gated.await.expect("join").is_err());
+    wait_for_activity(&app, &assistant_pid, "idle").await;
 
     // 4. Mid-turn user steer while assistant is still working must NOT drop the gate
     // until the active turn reaches idle; only a user turn from idle clears immediately.
+    app.agents
+        .set_activity(&app, &assistant_pid, "working", true, false)
+        .await
+        .expect("mark working");
     script
         .replies
         .lock()
@@ -3827,22 +3851,67 @@ async fn external_mcp_event_preserves_focus_user_flows_and_project_scope() {
         "assistant_focus reading a held mcp-event:* item must mark external context"
     );
 
-    // 6. Same-thread bot resume carries the external-context mark to the new process ID.
-    app.bots
-        .carry_external_context(
-            &app.db,
-            "assistant",
-            "session_assistant",
-            "process_assistant_resumed",
-        )
-        .await;
+    // 6. Same-thread bot resume (including interrupted-resume recovery via `resumed_from_session_id`
+    // and `ensure_now` -> `adopt_previous`) carries the external-context mark to the new process ID
+    // without calling any helper directly, while a fresh non-resumed session does NOT inherit it.
+    sqlx::query(
+        "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_assistant_resumed', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z'),
+           ('process_assistant_fresh', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z')",
+    )
+    .execute(app.db.write())
+    .await
+    .expect("seed resumed and fresh assistant processes");
+    sqlx::query(
+        "insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, resume_id, resumed_from_session_id, runtime_state) values
+           ('session_assistant_resumed', 'project_assistant', 'process_assistant_resumed', 'codex', 'assistant', 'assistant', '2026-12-02T00:00:00.000Z', ?, 'identity-assistant-resumed', 'thread', 'session_assistant', '{\"hostKind\":\"harness\"}'),
+           ('session_assistant_fresh', 'project_assistant', 'process_assistant_fresh', 'codex', 'assistant', 'assistant', '2026-12-02T00:00:00.000Z', ?, 'identity-assistant-fresh', 'thread-fresh', null, '{\"hostKind\":\"harness\"}')",
+    )
+    .bind(app.config.data_dir.to_str())
+    .bind(app.config.data_dir.to_str())
+    .execute(app.db.write())
+    .await
+    .expect("seed resumed and fresh assistant sessions");
     assert!(
         app.bots
             .has_external_context(&app.db, Some("assistant"), "process_assistant_resumed")
             .await,
-        "same-thread bot resume must carry external context to the new process ID"
+        "surviving same-thread resumed process must inherit external context even before adopt_previous"
     );
-    // Re-mark current process so we test terminal send_message and normal user flow from idle.
+    assert!(
+        !app.bots
+            .has_external_context(&app.db, Some("assistant"), "process_assistant_fresh")
+            .await,
+        "fresh non-resumed session must not inherit stale external context"
+    );
+    // Simulate `adopt_previous` during interrupted-resume recovery: mark transfers cleanly to new process ID.
+    app.bots
+        .carry_external_context_for_session(
+            &app.db,
+            "assistant",
+            "session_assistant_resumed",
+            "process_assistant_resumed",
+        )
+        .await;
+    assert_eq!(
+        crate::settings::read_raw(&app.db, "bot.external_context.v1:assistant")
+            .await
+            .expect("read setting")
+            .as_deref(),
+        Some("process_assistant_resumed"),
+        "adopt_previous must persist the transferred mark to the resumed process ID"
+    );
+    // Clean up extra test rows and re-mark current process for terminal send_message & idle user turn tests.
+    sqlx::query(
+        "delete from sessions where id in ('session_assistant_resumed', 'session_assistant_fresh')",
+    )
+    .execute(app.db.write())
+    .await
+    .expect("cleanup sessions");
+    sqlx::query("delete from processes where id in ('process_assistant_resumed', 'process_assistant_fresh')")
+        .execute(app.db.write())
+        .await
+        .expect("cleanup processes");
     app.bots
         .mark_external_context(&app.db, "assistant", &assistant_pid)
         .await;
@@ -3907,22 +3976,7 @@ async fn external_mcp_event_preserves_focus_user_flows_and_project_scope() {
 
     // Wait for async `approvals_changed` to settle activity back to `idle` after the
     // rejected permission before sending a fresh user turn from idle.
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let activity: Option<String> =
-                sqlx::query_scalar("select activity from processes where id = ?")
-                    .bind(&assistant_pid)
-                    .fetch_optional(app.db.read())
-                    .await
-                    .expect("read activity");
-            if activity.as_deref() == Some("idle") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .expect("activity should settle back to idle");
+    wait_for_activity(&app, &assistant_pid, "idle").await;
 
     // 8. Normal user-initiated turn from idle (`send_bot_input`) clears external context, so
     // `spawn_agent` succeeds directly without blocking on a permission card.

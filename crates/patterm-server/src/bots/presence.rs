@@ -119,32 +119,30 @@ impl super::Bots {
         }
     }
 
-    /// Carries an active external-context mark from `previous_session_id` to
-    /// `new_process_id` when resuming the same bot conversation thread.
-    pub async fn carry_external_context(
+    /// Carries an active external-context mark across same-thread resumes
+    /// (both ordinary resume and interrupted-resume recovery) by matching any
+    /// ancestor process in `session_id`'s `resumed_from_session_id` chain.
+    pub async fn carry_external_context_for_session(
         &self,
         db: &crate::database::Database,
         bot_id: &str,
-        previous_session_id: &str,
+        session_id: &str,
         new_process_id: &str,
     ) {
-        let prev_process_id: Option<String> =
-            sqlx::query_scalar("select process_id from sessions where id = ?")
-                .bind(previous_session_id)
-                .fetch_optional(db.read())
-                .await
-                .ok()
-                .flatten()
-                .flatten();
-        let Some(prev_process_id) = prev_process_id else {
+        let Ok(Some(stored)) = crate::settings::read_raw(db, &external_context_key(bot_id)).await
+        else {
             return;
         };
-        if self
-            .has_external_context(db, Some(bot_id), &prev_process_id)
-            .await
-        {
-            lock(&self.presence.external_context).remove(&prev_process_id);
-            lock(&self.presence.pending_external_clear).remove(&prev_process_id);
+        let stored = stored.trim();
+        if stored.is_empty() || stored == new_process_id {
+            if stored == new_process_id {
+                lock(&self.presence.external_context).insert(new_process_id.to_owned());
+            }
+            return;
+        }
+        if process_in_session_ancestors(db, session_id, stored).await {
+            lock(&self.presence.external_context).remove(stored);
+            lock(&self.presence.pending_external_clear).remove(stored);
             self.mark_external_context(db, bot_id, new_process_id).await;
         }
     }
@@ -165,16 +163,21 @@ impl super::Bots {
         };
         if let Some(bot_id) = resolved_bot {
             let key = external_context_key(&bot_id);
-            if let Ok(Some(stored)) = crate::settings::read_raw(db, &key).await
-                && stored.trim() == process_id
-            {
-                let _ = crate::settings::remove_raw(db, &key).await;
+            if let Ok(Some(stored)) = crate::settings::read_raw(db, &key).await {
+                let stored = stored.trim();
+                if stored == process_id
+                    || (!stored.is_empty()
+                        && process_in_process_ancestors(db, process_id, stored).await)
+                {
+                    let _ = crate::settings::remove_raw(db, &key).await;
+                }
             }
         }
     }
 
     /// Returns whether `process_id` is currently acting in untrusted external
-    /// MCP event context (hydrating from SQLite after a server restart).
+    /// MCP event context (hydrating from SQLite across restarts and same-thread
+    /// resumes).
     pub async fn has_external_context(
         &self,
         db: &crate::database::Database,
@@ -193,10 +196,15 @@ impl super::Bots {
         };
         if let Ok(Some(stored)) =
             crate::settings::read_raw(db, &external_context_key(&bot_id)).await
-            && stored.trim() == process_id
         {
-            lock(&self.presence.external_context).insert(process_id.to_owned());
-            return true;
+            let stored = stored.trim();
+            if stored == process_id
+                || (!stored.is_empty()
+                    && process_in_process_ancestors(db, process_id, stored).await)
+            {
+                lock(&self.presence.external_context).insert(process_id.to_owned());
+                return true;
+            }
         }
         false
     }
@@ -219,6 +227,58 @@ pub struct Tracker {
 
 fn external_context_key(bot_id: &str) -> String {
     format!("bot.external_context.v1:{bot_id}")
+}
+
+/// Returns whether `ancestor_process_id` belongs to a predecessor session in
+/// `session_id`'s `resumed_from_session_id` chain.
+async fn process_in_session_ancestors(
+    db: &crate::database::Database,
+    session_id: &str,
+    ancestor_process_id: &str,
+) -> bool {
+    let found: Option<i64> = sqlx::query_scalar(
+        "with recursive ancestors(id, process_id, prev_id, depth) as (
+             select id, process_id, resumed_from_session_id, 0
+             from sessions where id = ?
+             union all
+             select s.id, s.process_id, s.resumed_from_session_id, a.depth + 1
+             from sessions s
+             join ancestors a on s.id = a.prev_id
+             where a.depth < 64
+         )
+         select 1 from ancestors
+         where id != ? and process_id = ?
+         limit 1",
+    )
+    .bind(session_id)
+    .bind(session_id)
+    .bind(ancestor_process_id)
+    .fetch_optional(db.read())
+    .await
+    .ok()
+    .flatten();
+    found.is_some()
+}
+
+async fn process_in_process_ancestors(
+    db: &crate::database::Database,
+    process_id: &str,
+    ancestor_process_id: &str,
+) -> bool {
+    let session_id: Option<String> = sqlx::query_scalar(
+        "select id from sessions where process_id = ? order by started_at desc limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await
+    .ok()
+    .flatten();
+    match session_id {
+        Some(session_id) => {
+            process_in_session_ancestors(db, &session_id, ancestor_process_id).await
+        }
+        None => false,
+    }
 }
 
 impl Tracker {

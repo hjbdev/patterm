@@ -839,16 +839,7 @@ impl Bots {
             )
             .await;
             match resumed {
-                Ok(launched) => {
-                    self.carry_external_context(
-                        &app.db,
-                        &bot.id,
-                        &previous.session_id,
-                        &launched.process_id,
-                    )
-                    .await;
-                    return self.launched(app, &bot.id, launched).await;
-                }
+                Ok(launched) => return self.launched(app, &bot.id, launched).await,
                 // Codex returned a thread ID before its first turn saved a
                 // rollout. Nothing native exists to keep, so start fresh.
                 Err(AppError::Internal(ref error))
@@ -1237,6 +1228,9 @@ async fn adopt_previous(
     if replies > 0 {
         crate::notifications::counts_changed(app).await;
     }
+    app.bots
+        .carry_external_context_for_session(&app.db, bot_id, session_id, process_id)
+        .await;
     if !previous.is_empty() {
         app.timers
             .transfer_owner(app, &previous, process_id, session_id)
