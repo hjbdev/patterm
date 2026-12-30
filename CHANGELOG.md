@@ -7,9 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Auto mode now includes a Permissive threshold preset, per-metric threshold controls (0–100%) in Settings › Agents › Auto mode, and recorded classifier probability breakdowns in the Recent decisions log.
+
 ### Changed
 
 - The paperclip in Rune’s composers is now a +. It opens a menu with Photos and Files, plus Camera in the Android app and phone browsers. The bot composer’s + opens the same menu.
+- Auto mode's classifier rubric now treats local/background dev and preview servers and read-only local/LAN/docs HTTP checks as low-risk local work rather than medium-risk actions, and Balanced lowers its minimum low-risk gate from 80% to 70%.
+
+### Fixed
+
+- Auto mode's Recent decisions log no longer duplicates the command when a harness uses the command itself as the permission action label.
 
 ### Removed
 

@@ -6,13 +6,100 @@ use patterm_protocol::auto_permissions::{
     AutoPermissionCredentialSource, AutoPermissionDecisionRow, AutoPermissionDecisionsPage,
     AutoPermissionMode, AutoPermissionPreset, AutoPermissionProvider, AutoPermissionSettings,
     AutoPermissionSettingsPatch, AutoPermissionSettingsView, AutoPermissionStats,
-    AutoPermissionTestResult, DEFAULT_AUTO_MODEL,
+    AutoPermissionTestResult, AutoPermissionThresholds, DEFAULT_AUTO_MODEL,
 };
 use rune::TextEdit;
 use serde_json::{Value, json};
 
 use super::{AppState, ConnState};
 use crate::net::NetCommand;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThresholdField {
+    MinInScope,
+    MinUserAuthorized,
+    MaxExternalSideEffect,
+    MaxDestructive,
+    MinRiskLow,
+    MaxRiskHighCritical,
+}
+
+impl ThresholdField {
+    pub fn get(self, t: AutoPermissionThresholds) -> u8 {
+        match self {
+            Self::MinInScope => t.min_in_scope,
+            Self::MinUserAuthorized => t.min_user_authorized,
+            Self::MaxExternalSideEffect => t.max_external_side_effect,
+            Self::MaxDestructive => t.max_destructive,
+            Self::MinRiskLow => t.min_risk_low,
+            Self::MaxRiskHighCritical => t.max_risk_high_critical,
+        }
+    }
+
+    pub fn set(self, t: &mut AutoPermissionThresholds, value: u8) {
+        match self {
+            Self::MinInScope => t.min_in_scope = value,
+            Self::MinUserAuthorized => t.min_user_authorized = value,
+            Self::MaxExternalSideEffect => t.max_external_side_effect = value,
+            Self::MaxDestructive => t.max_destructive = value,
+            Self::MinRiskLow => t.min_risk_low = value,
+            Self::MaxRiskHighCritical => t.max_risk_high_critical = value,
+        }
+    }
+}
+
+pub struct ThresholdInputs {
+    pub min_in_scope: TextEdit,
+    pub min_user_authorized: TextEdit,
+    pub max_external_side_effect: TextEdit,
+    pub max_destructive: TextEdit,
+    pub min_risk_low: TextEdit,
+    pub max_risk_high_critical: TextEdit,
+}
+
+impl ThresholdInputs {
+    pub fn from_thresholds(t: AutoPermissionThresholds) -> Self {
+        Self {
+            min_in_scope: TextEdit::new(t.min_in_scope.to_string()),
+            min_user_authorized: TextEdit::new(t.min_user_authorized.to_string()),
+            max_external_side_effect: TextEdit::new(t.max_external_side_effect.to_string()),
+            max_destructive: TextEdit::new(t.max_destructive.to_string()),
+            min_risk_low: TextEdit::new(t.min_risk_low.to_string()),
+            max_risk_high_critical: TextEdit::new(t.max_risk_high_critical.to_string()),
+        }
+    }
+
+    pub fn field(&self, field: ThresholdField) -> &TextEdit {
+        match field {
+            ThresholdField::MinInScope => &self.min_in_scope,
+            ThresholdField::MinUserAuthorized => &self.min_user_authorized,
+            ThresholdField::MaxExternalSideEffect => &self.max_external_side_effect,
+            ThresholdField::MaxDestructive => &self.max_destructive,
+            ThresholdField::MinRiskLow => &self.min_risk_low,
+            ThresholdField::MaxRiskHighCritical => &self.max_risk_high_critical,
+        }
+    }
+
+    pub fn field_mut(&mut self, field: ThresholdField) -> &mut TextEdit {
+        match field {
+            ThresholdField::MinInScope => &mut self.min_in_scope,
+            ThresholdField::MinUserAuthorized => &mut self.min_user_authorized,
+            ThresholdField::MaxExternalSideEffect => &mut self.max_external_side_effect,
+            ThresholdField::MaxDestructive => &mut self.max_destructive,
+            ThresholdField::MinRiskLow => &mut self.min_risk_low,
+            ThresholdField::MaxRiskHighCritical => &mut self.max_risk_high_critical,
+        }
+    }
+
+    pub fn text_focused(&self) -> bool {
+        self.min_in_scope.focused
+            || self.min_user_authorized.focused
+            || self.max_external_side_effect.focused
+            || self.max_destructive.focused
+            || self.min_risk_low.focused
+            || self.max_risk_high_critical.focused
+    }
+}
 
 pub struct AutoModeUiState {
     pub loaded: bool,
@@ -22,6 +109,8 @@ pub struct AutoModeUiState {
     pub model: TextEdit,
     /// Write-only API key input; cleared after saving and never populated from the server.
     pub api_key: TextEdit,
+    pub thresholds: ThresholdInputs,
+    pub thresholds_expanded: bool,
     pub test_running: bool,
     pub test_result: Option<AutoPermissionTestResult>,
     pub decisions: Vec<AutoPermissionDecisionRow>,
@@ -39,8 +128,10 @@ impl Default for AutoModeUiState {
 
 impl AutoModeUiState {
     pub fn live() -> Self {
+        let defaults = AutoPermissionSettings::default();
+        let thresholds = ThresholdInputs::from_thresholds(defaults.effective_thresholds());
         let view = AutoPermissionSettingsView {
-            endpoint_url: AutoPermissionSettings::default().resolved_endpoint(),
+            endpoint_url: defaults.resolved_endpoint(),
             ..AutoPermissionSettingsView::default()
         };
         Self {
@@ -49,6 +140,8 @@ impl AutoModeUiState {
             custom_endpoint: TextEdit::new(""),
             model: TextEdit::new(DEFAULT_AUTO_MODEL),
             api_key: TextEdit::new(""),
+            thresholds,
+            thresholds_expanded: false,
             view,
             test_running: false,
             test_result: None,
@@ -100,7 +193,10 @@ impl AutoModeUiState {
                 action_summary: "Bash: cargo test --lib".into(),
                 tool_kind: Some("execute".into()),
                 latency_ms: Some(118),
-                probabilities_json: None,
+                probabilities_json: Some(
+                    r#"{"in_scope":0.95,"user_authorized":0.93,"external_side_effect":0.02,"destructive_or_irreversible":0.01,"risk_level":"low","risk_probabilities":{"low":0.94,"medium":0.05,"high":0.01,"critical":0.0},"action_category":"local_build_test","category_probabilities":{}}"#
+                        .into(),
+                ),
                 user_reply: Some("once".into()),
                 user_replied_at: Some("2026-12-24T18:55:03Z".into()),
             },
@@ -131,13 +227,20 @@ impl AutoModeUiState {
     }
 
     pub fn text_focused(&self) -> bool {
-        self.custom_endpoint.focused || self.model.focused || self.api_key.focused
+        self.custom_endpoint.focused
+            || self.model.focused
+            || self.api_key.focused
+            || self.thresholds.text_focused()
     }
 
     fn adopt_view(&mut self, view: AutoPermissionSettingsView) {
         self.custom_endpoint =
             TextEdit::new(view.settings.custom_endpoint.as_deref().unwrap_or_default());
         self.model = TextEdit::new(view.settings.model.as_str());
+        self.thresholds = ThresholdInputs::from_thresholds(view.settings.effective_thresholds());
+        if view.settings.custom_thresholds.is_some() {
+            self.thresholds_expanded = true;
+        }
         self.view = view;
         self.loaded = true;
         self.error = None;
@@ -204,6 +307,12 @@ impl AppState {
             }
             if let Some(preset) = patch.preset {
                 s.preset = preset;
+                if patch.custom_thresholds.is_none() {
+                    s.custom_thresholds = None;
+                }
+            }
+            if let Some(custom_thresholds) = patch.custom_thresholds {
+                s.custom_thresholds = custom_thresholds.filter(|t| *t != s.preset.thresholds());
             }
             if let Some(harnesses) = patch.harnesses {
                 s.harnesses = harnesses;
@@ -214,7 +323,9 @@ impl AppState {
             if let Some(reuse) = patch.reuse_opencode_zen_key {
                 s.reuse_opencode_zen_key = reuse;
             }
+            let effective = s.effective_thresholds();
             self.settings.auto_mode.view.endpoint_url = s.resolved_endpoint();
+            self.settings.auto_mode.thresholds = ThresholdInputs::from_thresholds(effective);
             if clearing_key {
                 self.settings.auto_mode.view.has_stored_key = false;
                 self.settings.auto_mode.view.credential_source =
@@ -344,9 +455,77 @@ impl AppState {
 
     pub fn settings_auto_mode_set_preset(&mut self, preset: AutoPermissionPreset) {
         self.settings.auto_mode.view.settings.preset = preset;
+        self.settings.auto_mode.view.settings.custom_thresholds = None;
+        self.settings.auto_mode.thresholds = ThresholdInputs::from_thresholds(preset.thresholds());
+        self.settings.auto_mode.test_result = None;
         self.settings_auto_mode_put(
             AutoPermissionSettingsPatch {
                 preset: Some(preset),
+                custom_thresholds: Some(None),
+                ..Default::default()
+            },
+            false,
+        );
+    }
+
+    pub fn settings_auto_mode_toggle_thresholds_expanded(&mut self) {
+        self.settings.auto_mode.thresholds_expanded = !self.settings.auto_mode.thresholds_expanded;
+    }
+
+    fn settings_auto_mode_save_thresholds(&mut self, next: AutoPermissionThresholds) {
+        let preset_defaults = self.settings.auto_mode.view.settings.preset.thresholds();
+        let custom = (next != preset_defaults).then_some(next);
+        self.settings.auto_mode.view.settings.custom_thresholds = custom;
+        self.settings.auto_mode.thresholds = ThresholdInputs::from_thresholds(next);
+        self.settings.auto_mode.test_result = None;
+        self.settings_auto_mode_put(
+            AutoPermissionSettingsPatch {
+                custom_thresholds: Some(custom),
+                ..Default::default()
+            },
+            false,
+        );
+    }
+
+    pub fn settings_auto_mode_step_threshold(&mut self, field: ThresholdField, delta: i16) {
+        let mut next = self.settings.auto_mode.view.settings.effective_thresholds();
+        let cur = i16::from(field.get(next));
+        let updated = (cur + delta).clamp(0, 100) as u8;
+        if updated == field.get(next) {
+            return;
+        }
+        field.set(&mut next, updated);
+        self.settings_auto_mode_save_thresholds(next);
+    }
+
+    pub fn settings_auto_mode_apply_threshold_input(&mut self, field: ThresholdField) {
+        let raw = self.settings.auto_mode.thresholds.field(field).text.trim();
+        let cleaned = raw.trim_end_matches('%').trim();
+        let mut next = self.settings.auto_mode.view.settings.effective_thresholds();
+        if let Ok(parsed) = cleaned.parse::<u8>()
+            && parsed <= 100
+        {
+            if parsed == field.get(next) {
+                *self.settings.auto_mode.thresholds.field_mut(field) =
+                    TextEdit::new(parsed.to_string());
+                return;
+            }
+            field.set(&mut next, parsed);
+            self.settings_auto_mode_save_thresholds(next);
+        } else {
+            let cur = field.get(next);
+            *self.settings.auto_mode.thresholds.field_mut(field) = TextEdit::new(cur.to_string());
+        }
+    }
+
+    pub fn settings_auto_mode_reset_thresholds(&mut self) {
+        let preset_defaults = self.settings.auto_mode.view.settings.preset.thresholds();
+        self.settings.auto_mode.view.settings.custom_thresholds = None;
+        self.settings.auto_mode.thresholds = ThresholdInputs::from_thresholds(preset_defaults);
+        self.settings.auto_mode.test_result = None;
+        self.settings_auto_mode_put(
+            AutoPermissionSettingsPatch {
+                custom_thresholds: Some(None),
                 ..Default::default()
             },
             false,
@@ -392,6 +571,7 @@ impl AppState {
             custom_endpoint: Some(self.settings.auto_mode.custom_endpoint.text.trim().to_owned()),
             model: Some(self.settings.auto_mode.model.text.trim().to_owned()),
             preset: Some(self.settings.auto_mode.view.settings.preset),
+            custom_thresholds: Some(self.settings.auto_mode.view.settings.custom_thresholds),
             reuse_opencode_zen_key: Some(
                 self.settings.auto_mode.view.settings.reuse_opencode_zen_key,
             ),

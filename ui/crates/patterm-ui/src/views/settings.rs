@@ -4345,4 +4345,64 @@ module.exports = {
         let row = find(&rt, "launch-preset-row").expect("presets").rect;
         assert!(first.rect[0] >= row[0], "{:?} starts before {row:?}", first.rect);
     }
+
+    #[test]
+    fn auto_mode_thresholds_panel_and_presets_render_within_both_viewports() {
+        use patterm_protocol::auto_permissions::AutoPermissionPreset;
+
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::AutoMode);
+            s.settings.auto_mode.thresholds_expanded = true;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+
+            for key in [
+                "settings-auto-mode-preset",
+                "settings-auto-mode-toggle-thresholds",
+                "settings-auto-mode-thresholds-panel",
+                "settings-auto-mode-threshold-min-in-scope",
+                "settings-auto-mode-threshold-min-user-authorized",
+                "settings-auto-mode-threshold-max-external",
+                "settings-auto-mode-threshold-max-destructive",
+                "settings-auto-mode-threshold-min-risk-low",
+                "settings-auto-mode-threshold-max-risk-high-critical",
+                "auto-dec-auto_demo_1",
+            ] {
+                let rect =
+                    find(&rt, key).unwrap_or_else(|| panic!("missing key {key} at {vw}x{vh}")).rect;
+                assert!(
+                    rect[0] >= -0.5 && rect[0] + rect[2] <= vw + 0.5,
+                    "{key} overflows width {vw}: {rect:?}"
+                );
+            }
+
+            // Switch to Permissive, then step a threshold and reset back to preset.
+            rt.update(|st, _| st.settings_auto_mode_set_preset(AutoPermissionPreset::Permissive));
+            settle(&mut rt);
+            assert_eq!(
+                rt.state.settings.auto_mode.view.settings.preset,
+                AutoPermissionPreset::Permissive
+            );
+            assert_eq!(rt.state.settings.auto_mode.view.settings.custom_thresholds, None);
+            assert_eq!(
+                rt.state.settings.auto_mode.view.settings.effective_thresholds().min_risk_low,
+                0
+            );
+
+            rt.update(|st, _| {
+                st.settings_auto_mode_step_threshold(
+                    crate::state::settings::auto_mode::ThresholdField::MinRiskLow,
+                    25,
+                );
+            });
+            settle(&mut rt);
+            assert!(rt.state.settings.auto_mode.view.settings.custom_thresholds.is_some());
+            assert!(find(&rt, "settings-auto-mode-reset-thresholds").is_some());
+
+            rt.update(|st, _| st.settings_auto_mode_reset_thresholds());
+            settle(&mut rt);
+            assert_eq!(rt.state.settings.auto_mode.view.settings.custom_thresholds, None);
+            assert!(find(&rt, "settings-auto-mode-reset-thresholds").is_none());
+        }
+    }
 }

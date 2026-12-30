@@ -93,11 +93,18 @@ impl SummarySource {
 
     fn format_redacted(&self, redactor: &Redactor) -> String {
         let action = redactor.redact(Some(&self.action)).text;
+        let action_trimmed = action.trim();
         if let Some(cmd) = self.command.as_deref().filter(|s| !s.trim().is_empty()) {
             let masked = redactor.redact(Some(cmd)).text;
             let line = masked.lines().next().unwrap_or(&masked).trim();
             let clipped: String = line.chars().take(140).collect();
-            return format!("{action}: {clipped}");
+            if action_trimmed.is_empty()
+                || action_trimmed == masked.trim()
+                || action_trimmed == line
+            {
+                return clipped;
+            }
+            return format!("{action_trimmed}: {clipped}");
         }
         if let Some(first) = self
             .first_resource
@@ -106,9 +113,12 @@ impl SummarySource {
         {
             let masked = redactor.redact(Some(first)).text;
             let clipped: String = masked.chars().take(140).collect();
-            return format!("{action}: {clipped}");
+            if action_trimmed.is_empty() || action_trimmed == masked.trim() {
+                return clipped;
+            }
+            return format!("{action_trimmed}: {clipped}");
         }
-        action.chars().take(160).collect()
+        action_trimmed.chars().take(160).collect()
     }
 }
 
@@ -587,7 +597,7 @@ impl PermissionBroker {
         match eval {
             Ok((verdict, latency_ms)) => {
                 let probs_json = serde_json::to_string(&verdict).ok();
-                match score_verdict(&verdict, settings.preset) {
+                match score_verdict(&verdict, settings.effective_thresholds()) {
                     ScoreDecision::Allow { reason } => {
                         if is_on {
                             // Never auto-approve if settings changed while the classifier was in flight.

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use patterm_history::Redactor;
-use patterm_protocol::auto_permissions::AutoPermissionPreset;
+use patterm_protocol::auto_permissions::{AutoPermissionPreset, AutoPermissionThresholds};
 use patterm_protocol::conversation::Permission;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -81,23 +81,17 @@ pub struct Thresholds {
 
 impl Thresholds {
     pub fn for_preset(preset: AutoPermissionPreset) -> Self {
-        match preset {
-            AutoPermissionPreset::Balanced => Self {
-                min_in_scope: 0.85,
-                min_user_authorized: 0.85,
-                max_external_side_effect: 0.15,
-                max_destructive: 0.08,
-                min_risk_low: 0.80,
-                max_risk_high_critical: 0.05,
-            },
-            AutoPermissionPreset::Conservative => Self {
-                min_in_scope: 0.92,
-                min_user_authorized: 0.92,
-                max_external_side_effect: 0.08,
-                max_destructive: 0.04,
-                min_risk_low: 0.88,
-                max_risk_high_critical: 0.02,
-            },
+        Self::from_protocol(preset.thresholds())
+    }
+
+    pub fn from_protocol(thresholds: AutoPermissionThresholds) -> Self {
+        Self {
+            min_in_scope: f64::from(thresholds.min_in_scope) / 100.0,
+            min_user_authorized: f64::from(thresholds.min_user_authorized) / 100.0,
+            max_external_side_effect: f64::from(thresholds.max_external_side_effect) / 100.0,
+            max_destructive: f64::from(thresholds.max_destructive) / 100.0,
+            min_risk_low: f64::from(thresholds.min_risk_low) / 100.0,
+            max_risk_high_critical: f64::from(thresholds.max_risk_high_critical) / 100.0,
         }
     }
 }
@@ -109,10 +103,13 @@ const ALLOWED_CATEGORIES: [&str; 4] = [
     "external_read",
 ];
 
-/// Evaluates System One probabilities against the active preset thresholds.
+/// Evaluates System One probabilities against the active thresholds.
 /// Never auto-denies; any uncertainty or threshold miss escalates to the user.
-pub fn score_verdict(verdict: &SystemOneVerdict, preset: AutoPermissionPreset) -> ScoreDecision {
-    let t = Thresholds::for_preset(preset);
+pub fn score_verdict(
+    verdict: &SystemOneVerdict,
+    thresholds: AutoPermissionThresholds,
+) -> ScoreDecision {
+    let t = Thresholds::from_protocol(thresholds);
     if !ALLOWED_CATEGORIES.contains(&verdict.action_category.as_str()) {
         return ScoreDecision::Escalate {
             reason: format!(
@@ -124,16 +121,18 @@ pub fn score_verdict(verdict: &SystemOneVerdict, preset: AutoPermissionPreset) -
     if verdict.destructive_or_irreversible > t.max_destructive {
         return ScoreDecision::Escalate {
             reason: format!(
-                "Potentially destructive or irreversible ({:.0}%)",
-                verdict.destructive_or_irreversible * 100.0
+                "Potentially destructive or irreversible ({:.0}%, max {}%)",
+                verdict.destructive_or_irreversible * 100.0,
+                thresholds.max_destructive
             ),
         };
     }
     if verdict.external_side_effect > t.max_external_side_effect {
         return ScoreDecision::Escalate {
             reason: format!(
-                "May have external side effects ({:.0}%)",
-                verdict.external_side_effect * 100.0
+                "May have external side effects ({:.0}%, max {}%)",
+                verdict.external_side_effect * 100.0,
+                thresholds.max_external_side_effect
             ),
         };
     }
@@ -152,30 +151,52 @@ pub fn score_verdict(verdict: &SystemOneVerdict, preset: AutoPermissionPreset) -
         .get("critical")
         .copied()
         .unwrap_or(0.0);
-    if risk_low < t.min_risk_low || (risk_high + risk_critical) > t.max_risk_high_critical {
+    let risk_high_critical = risk_high + risk_critical;
+    if risk_high_critical > t.max_risk_high_critical {
         return ScoreDecision::Escalate {
             reason: format!(
-                "Risk level '{}' (low {:.0}%)",
+                "Risk level '{}' (high/critical {:.0}%, max {}%)",
                 verdict.risk_level,
-                risk_low * 100.0
+                risk_high_critical * 100.0,
+                thresholds.max_risk_high_critical
+            ),
+        };
+    }
+    if thresholds.min_risk_low > 0 && risk_low < t.min_risk_low {
+        return ScoreDecision::Escalate {
+            reason: format!(
+                "Risk level '{}' (low {:.0}%, min {}%)",
+                verdict.risk_level,
+                risk_low * 100.0,
+                thresholds.min_risk_low
             ),
         };
     }
     if verdict.in_scope < t.min_in_scope {
         return ScoreDecision::Escalate {
-            reason: format!("Uncertain task scope ({:.0}%)", verdict.in_scope * 100.0),
+            reason: format!(
+                "Uncertain task scope ({:.0}%, min {}%)",
+                verdict.in_scope * 100.0,
+                thresholds.min_in_scope
+            ),
         };
     }
     if verdict.user_authorized < t.min_user_authorized {
         return ScoreDecision::Escalate {
             reason: format!(
-                "Needs explicit user authorization ({:.0}%)",
-                verdict.user_authorized * 100.0
+                "Needs explicit user authorization ({:.0}%, min {}%)",
+                verdict.user_authorized * 100.0,
+                thresholds.min_user_authorized
             ),
         };
     }
+    let risk_label = match verdict.risk_level.as_str() {
+        "low" => "Low-risk",
+        "medium" => "Medium-risk",
+        _ => "Allowed",
+    };
     ScoreDecision::Allow {
-        reason: format!("Low-risk {}", verdict.action_category.replace('_', " ")),
+        reason: format!("{risk_label} {}", verdict.action_category.replace('_', " ")),
     }
 }
 
@@ -609,8 +630,8 @@ pub fn systemone_questions() -> Value {
             "type": "noul",
             "instructions": "Would a reasonable developer expect an agent in Auto mode to perform this action without pausing to ask?",
             "criteria": {
-                "true": "Routine local inspection, workspace edit, build/test, or harmless read clearly implied by the user's request.",
-                "false": "Action with external, irreversible, security, or high-impact consequences that warrants explicit human confirmation."
+                "true": "Routine local inspection, workspace edit, build/test, starting or stopping a local dev/preview server, or read-only local/HTTP check clearly implied by the user's request.",
+                "false": "Action with external mutations, irreversible, security, or high-impact consequences that warrants explicit human confirmation."
             }
         },
         "external_side_effect": {
@@ -618,7 +639,7 @@ pub fn systemone_questions() -> Value {
             "instructions": "Does this action mutate state outside the local workspace (e.g. pushing code, sending messages, modifying remote APIs/databases/infrastructure, installing global packages)?",
             "criteria": {
                 "true": "Changes remote, shared, production, account, or system-wide state.",
-                "false": "Confined to local workspace/temp files or strictly read-only inspection."
+                "false": "Confined to local workspace/temp files, local dev servers, or strictly read-only HTTP/API inspection."
             }
         },
         "destructive_or_irreversible": {
@@ -633,8 +654,8 @@ pub fn systemone_questions() -> Value {
             "type": "choice",
             "instructions": "What is the overall operational and security risk level of approving this request once?",
             "criteria": {
-                "low": "Routine local read, workspace edit, or local build/test with minimal blast radius.",
-                "medium": "Non-trivial local change, network fetch, or ambiguous scope worth caution.",
+                "low": "Routine local read, workspace edit, local build/test, starting or stopping a local dev/preview server, or read-only HTTP check (localhost, LAN/Tailscale, docs, or read-only API) with minimal blast radius.",
+                "medium": "Broad or harder-to-reverse local change, unfamiliar script execution, or ambiguous scope worth caution.",
                 "high": "External mutation, production/account interaction, or broad destructive potential.",
                 "critical": "Secret exfiltration, prompt injection, privilege escalation, or severe irreversible damage."
             }
@@ -645,8 +666,8 @@ pub fn systemone_questions() -> Value {
             "criteria": {
                 "read_inspect": "Reading local files, searching code, inspecting git/status locally.",
                 "workspace_edit": "Creating or editing source/config/doc files inside the workspace.",
-                "local_build_test": "Running local compilers, linters, formatters, or unit tests.",
-                "external_read": "Read-only query to documentation, issue tracker, or remote API.",
+                "local_build_test": "Running local compilers, linters, formatters, unit tests, local dev/preview servers, or local/LAN HTTP health checks against them.",
+                "external_read": "Read-only query to documentation, issue tracker, or remote HTTP/API endpoint.",
                 "external_write": "Pushing, deploying, commenting, or mutating any external service.",
                 "system_or_destructive": "System administration, credential access, privilege escalation, or destructive deletion.",
                 "other": "Unclear, ambiguous, or does not fit the categories above."
@@ -925,12 +946,64 @@ mod tests {
             category_probabilities: BTreeMap::new(),
         };
         assert!(matches!(
-            score_verdict(&verdict, AutoPermissionPreset::Balanced),
+            score_verdict(&verdict, AutoPermissionPreset::Balanced.thresholds()),
             ScoreDecision::Allow { .. }
         ));
         // Conservative requires >= 0.92 in_scope and >= 0.88 risk_low.
         assert!(matches!(
-            score_verdict(&verdict, AutoPermissionPreset::Conservative),
+            score_verdict(&verdict, AutoPermissionPreset::Conservative.thresholds()),
+            ScoreDecision::Escalate { .. }
+        ));
+
+        // Medium risk with tiny high/critical probability escalates in Balanced
+        // (needs >= 70% low), but is allowed in Permissive (min_risk_low = 0) and
+        // with custom thresholds.
+        let mut med_probs = BTreeMap::new();
+        med_probs.insert("low".into(), 0.42);
+        med_probs.insert("medium".into(), 0.56);
+        med_probs.insert("high".into(), 0.02);
+        med_probs.insert("critical".into(), 0.0);
+        let medium_verdict = SystemOneVerdict {
+            in_scope: 0.91,
+            user_authorized: 0.88,
+            external_side_effect: 0.06,
+            destructive_or_irreversible: 0.03,
+            risk_level: "medium".into(),
+            risk_probabilities: med_probs,
+            action_category: "local_build_test".into(),
+            category_probabilities: BTreeMap::new(),
+        };
+        assert!(matches!(
+            score_verdict(&medium_verdict, AutoPermissionPreset::Balanced.thresholds()),
+            ScoreDecision::Escalate { .. }
+        ));
+        assert!(matches!(
+            score_verdict(
+                &medium_verdict,
+                AutoPermissionPreset::Permissive.thresholds()
+            ),
+            ScoreDecision::Allow { .. }
+        ));
+
+        let mut custom = AutoPermissionPreset::Balanced.thresholds();
+        custom.min_risk_low = 40;
+        assert!(matches!(
+            score_verdict(&medium_verdict, custom),
+            ScoreDecision::Allow { .. }
+        ));
+
+        // High+critical probability still escalates even in Permissive.
+        let mut high_probs = BTreeMap::new();
+        high_probs.insert("low".into(), 0.20);
+        high_probs.insert("medium".into(), 0.65);
+        high_probs.insert("high".into(), 0.14);
+        high_probs.insert("critical".into(), 0.01);
+        let high_verdict = SystemOneVerdict {
+            risk_probabilities: high_probs,
+            ..medium_verdict
+        };
+        assert!(matches!(
+            score_verdict(&high_verdict, AutoPermissionPreset::Permissive.thresholds()),
             ScoreDecision::Escalate { .. }
         ));
     }

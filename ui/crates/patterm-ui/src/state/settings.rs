@@ -222,7 +222,7 @@ impl SettingsSection {
             }
             Self::Bots => "assistant voice add bot avatar model digests focus requests discord",
             Self::AutoMode => {
-                "auto mode permission approver classifier jev systemone opencode zen typesafe shadow conservative balanced routines"
+                "auto mode permission approver classifier jev systemone opencode zen typesafe shadow conservative balanced permissive thresholds custom routines"
             }
             Self::AutoSummaries => {
                 "titles summaries summary recap enable provider model reasoning interval summariser"
