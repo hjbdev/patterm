@@ -738,6 +738,7 @@ impl AppState {
         for scope in [&mut self.usage.host, &mut self.routines.host] {
             scope.observe(&peers);
         }
+        self.sandboxes_dashboard_on_hosts(&peers);
         self.feed_on_hosts();
         self.mention_presets_observe_hosts();
         self.sandboxes_observe_hosts();

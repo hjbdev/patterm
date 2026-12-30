@@ -190,6 +190,7 @@ pub enum NotificationTarget {
         message: Option<String>,
     },
     Usage,
+    Sandboxes,
     Feed,
 }
 
@@ -258,6 +259,7 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
         ["bots", bot] => NotificationTarget::Bot((*bot).to_owned()),
         ["projects"] => NotificationTarget::Projects,
         ["usage"] => NotificationTarget::Usage,
+        ["sandboxes"] => NotificationTarget::Sandboxes,
         ["feed"] => NotificationTarget::Feed,
         // Automations show the log that used to have its own page.
         ["routines", "log"] => NotificationTarget::Routines {
@@ -4073,6 +4075,7 @@ impl AppState {
                 }
             }
             NotificationTarget::Usage => self.open_mobile_tab(Tab::Usage),
+            NotificationTarget::Sandboxes => self.open_mobile_tab(Tab::Sandboxes),
             NotificationTarget::Feed => self.open_mobile_tab(Tab::Feed),
             // The desktop has no projects page: the tray just closes.
             NotificationTarget::Projects => {

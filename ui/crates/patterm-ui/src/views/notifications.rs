@@ -443,9 +443,9 @@ pub fn list_header(s: &AppState, show_title: bool) -> El {
 
 /// `h-[min(560px,calc(100dvh-4rem))]` popover.
 pub const NOTIF_PANEL_H: f32 = 560.0;
-/// The bell's bottom edge above the window's: the rail's `pb-2` plus Scheduled, Usage
-/// and Settings (`36px` each, `gap-1`) below it.
-const BELL_BOTTOM_INSET: f32 = 8.0 + 3.0 * 36.0 + 3.0 * 4.0;
+/// The bell's bottom edge above the window's: the rail's `pb-2` plus Scheduled, Usage,
+/// Sandboxes and Settings (`36px` each, `gap-1`) below it.
+const BELL_BOTTOM_INSET: f32 = 8.0 + 4.0 * 36.0 + 4.0 * 4.0;
 
 /// Desktop NotificationTray popover (`side="right" align="end"`, `w-[380px]`): beside the
 /// rail bell with its bottom edge level with the bell's.

@@ -8,7 +8,11 @@ If you run 0.10.0-beta.1, **update to beta.2**. This beta has everything fixed i
 
 If you updated from 0.8.0 or an early beta to 0.9.0 in Settings › About on Linux, **check `~/.config/patterm/patterm.env`**. That update removed any lines you’d added, including `PATTERM_OWNER_LOGIN`. Restore those lines. For “Only me”, you can choose it again in Settings › Remote access instead.
 
-Restarting a busy sandboxed agent now works once you confirm. See the [changelog](https://github.com/hjbdev/patterm/blob/v0.10.0-beta.2/CHANGELOG.md) for all the fixes.
+### Sandboxes in Rune
+
+Open **Sandboxes** alongside **Usage** to see how much capacity is available on the selected host, check startup times and find workspaces that need attention.
+
+You can now restart a busy sandboxed agent after confirming. Stopping an agent just as its sandbox becomes ready leaves the workspace available to resume. See the [changelog](https://github.com/hjbdev/patterm/blob/v0.10.0-beta.2/CHANGELOG.md) for all the fixes.
 
 Sandboxes are still experimental and off by default. See the [0.10.0-beta.1 notes](https://github.com/hjbdev/patterm/releases/tag/v0.10.0-beta.1) for how to try one.
 

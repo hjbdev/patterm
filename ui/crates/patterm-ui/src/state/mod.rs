@@ -33,6 +33,7 @@ pub mod record_edit;
 pub mod resume;
 pub mod routines;
 pub mod sandboxes;
+pub mod sandboxes_dashboard;
 pub mod sandboxes_git;
 pub mod secrets;
 pub mod settings;
@@ -1293,6 +1294,7 @@ impl AppState {
             Tab::Settings => self.ensure_settings_loaded(),
             Tab::Routines => self.ensure_routines_loaded(),
             Tab::Usage => self.ensure_usage_loaded(),
+            Tab::Sandboxes => self.ensure_sandboxes_dashboard_loaded(),
             Tab::Feed => self.open_feed(),
         }
         if matches!(tab, Tab::Conversation | Tab::NewConversation) {
@@ -1827,6 +1829,7 @@ impl AppState {
                 self.request_notifications();
                 self.browser_on_connected();
                 self.sandboxes_on_connected();
+                self.sandboxes_dashboard_on_connected();
                 self.read_secrets();
                 self.restart_project_folders();
             }
@@ -1893,6 +1896,7 @@ impl AppState {
                 // Replies still owed by the old connection never reach the usage page.
                 self.usage.host.refence();
                 self.settings_usage_on_disconnect();
+                self.sandboxes_dashboard_on_disconnected();
                 // The hosts read died with the socket; the next page entry reads them again.
                 self.hosts_requested = false;
                 self.hosts_changed = false;
@@ -2052,6 +2056,10 @@ impl AppState {
                 }
                 if id == "launch_sandbox_agent" {
                     self.on_sandbox_launch_reply(ok, result, error);
+                    return;
+                }
+                if id.starts_with("sandbox_dash:") {
+                    self.on_sandbox_dashboard_reply(&id, ok, result, error);
                     return;
                 }
                 if id.starts_with("sandbox:") {

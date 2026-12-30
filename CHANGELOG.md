@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.10.0-beta.2] - 2026-12-27
+## [0.10.0-beta.2] - 2026-12-30
+
+### Added
+
+- Open Sandboxes alongside Usage in Rune to check capacity on each host, see how long workspaces take to start and find sandboxes that need attention.
 
 ### Security
 
@@ -17,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Restarting a busy sandboxed agent now works once you confirm.
+- Stopping an agent just as its sandbox becomes ready no longer leaves the workspace stuck on Cancelling.
 - The other fixes in 0.9.1.
 
 ## [0.10.0-beta.1] - 2026-12-26

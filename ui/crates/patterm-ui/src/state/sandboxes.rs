@@ -171,6 +171,8 @@ pub struct SandboxesUiState {
     pub conv_details_open: bool,
     /// Pending patch fetch sequence to drop stale patch replies.
     pub(crate) patch_seq: u64,
+    /// Standalone Sandboxes dashboard state (`Tab::Sandboxes`).
+    pub dashboard: super::sandboxes_dashboard::SandboxDashboardState,
 }
 
 impl Default for SandboxesUiState {
@@ -208,6 +210,7 @@ impl SandboxesUiState {
             git_patch_seq: 0,
             conv_details_open: false,
             patch_seq: 0,
+            dashboard: super::sandboxes_dashboard::SandboxDashboardState::live(),
         }
     }
 
@@ -227,6 +230,12 @@ impl SandboxesUiState {
         });
         st.workspaces.insert(demo_ws.id.clone(), demo_ws);
         st.git_statuses.insert(demo_git.sandbox_id.clone(), demo_git);
+        st.dashboard = super::sandboxes_dashboard::SandboxDashboardState::demo();
+        if let Some(list) = st.dashboard.sandboxes.clone() {
+            for ws in list {
+                st.workspaces.insert(ws.id.clone(), ws);
+            }
+        }
         st
     }
 
@@ -244,6 +253,7 @@ impl SandboxesUiState {
                 .git_modal
                 .as_ref()
                 .is_some_and(super::sandboxes_git::SandboxGitModal::text_focused)
+            || self.dashboard.text_focused()
     }
 
     pub fn reset_launch_choice(&mut self) {
@@ -852,9 +862,13 @@ impl AppState {
         self.sandboxes.local_settings = None;
         self.sandboxes.remote_epoch = self.sandboxes.remote_epoch.wrapping_add(1);
         self.sandboxes.remote_settings.clear();
+        self.sandboxes.dashboard.loaded = false;
 
         if self.conn != ConnState::Live {
             return;
+        }
+        if self.tab == Tab::Sandboxes {
+            self.refresh_sandboxes_dashboard();
         }
         if self.tab == Tab::NewConversation || self.shell.new_agent_open || self.nav.palette.open {
             self.ensure_launch_sandbox_data();
@@ -1395,14 +1409,27 @@ impl AppState {
     /// Jump from Settings › Sandboxes (or any workspace list) straight to the
     /// sandbox's conversation, even when Sandboxes opt-in is disabled.
     pub fn sandbox_open_session(&mut self, sandbox_id: &str) {
-        let ws = self.sandboxes.workspaces.get(sandbox_id).cloned().or_else(|| {
-            self.settings
-                .sandboxes
-                .sandboxes
-                .as_ref()
-                .and_then(|list| list.iter().find(|w| w.id == sandbox_id))
-                .cloned()
-        });
+        let ws = self
+            .sandboxes
+            .workspaces
+            .get(sandbox_id)
+            .cloned()
+            .or_else(|| {
+                self.sandboxes
+                    .dashboard
+                    .sandboxes
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|w| w.id == sandbox_id))
+                    .cloned()
+            })
+            .or_else(|| {
+                self.settings
+                    .sandboxes
+                    .sandboxes
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|w| w.id == sandbox_id))
+                    .cloned()
+            });
         let Some(ws) = ws else { return };
         if self.tab == Tab::Settings {
             self.settings_on_leave();
@@ -1482,6 +1509,7 @@ impl AppState {
                 list.retain(|item| item.state != SandboxState::Destroyed);
             }
         }
+        self.sandboxes_dashboard_mirror_workspace(&ws);
         self.sandboxes.upsert_workspace(ws);
     }
 
