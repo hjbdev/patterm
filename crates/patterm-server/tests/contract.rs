@@ -6438,12 +6438,20 @@ async fn mcp_catalogue_lists_discord_reply_only_for_enabled_bots() {
     assert!(!listed(Some(&helper)).contains(&"discord_history"));
 }
 
+/// Serializes contract tests that read or toggle the process-global
+/// `figures::ENABLED` switch so concurrent test runs cannot race on it.
+static FIGURES_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Bots and the assistant answer in text: the figure tools leave their
 /// catalogue, help and execute, and refuse direct calls. Project agents
 /// keep them.
 #[tokio::test]
 async fn figure_tools_are_off_for_bots_and_the_assistant() {
+    let _figures_lock = FIGURES_SWITCH_LOCK.lock().await;
     let server = server_with(48021, None, None).await;
+    patterm_server::figures::enabled(&server.app.db)
+        .await
+        .expect("init figures switch");
     let fixture = tempfile::Builder::new()
         .prefix("patterm-mcp-figures-")
         .rand_bytes(6)
@@ -6672,7 +6680,11 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
 /// HTTP read routes, and the figures switch gates them.
 #[tokio::test]
 async fn native_figures_and_templates_round_trip() {
+    let _figures_lock = FIGURES_SWITCH_LOCK.lock().await;
     let server = server(None).await;
+    patterm_server::figures::enabled(&server.app.db)
+        .await
+        .expect("init figures switch");
     let fixture = tempfile::Builder::new()
         .prefix("patterm-native-figures-")
         .rand_bytes(6)
@@ -6956,6 +6968,14 @@ async fn native_figures_and_templates_round_trip() {
             "{tool}: {reply}"
         );
     }
+    server
+        .app
+        .put("/api/settings/figures")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "enabled": true }))
+        .await
+        .assert_ok();
 }
 
 /// An ended agent reads its linked imported history through the real MCP
@@ -13847,7 +13867,11 @@ async fn mcp_apps_capture_isolation_and_pinned_bridge_work_alongside_native_figu
         .with_state(Arc::clone(&mock_state));
     tokio::spawn(async move { axum::serve(listener, mock_router).await });
 
+    let _figures_lock = FIGURES_SWITCH_LOCK.lock().await;
     let srv = server(None).await;
+    patterm_server::figures::enabled(&srv.app.db)
+        .await
+        .expect("init figures switch");
     let fixture = tempfile::Builder::new()
         .prefix("patterm-mcp-apps-")
         .rand_bytes(6)
@@ -14128,9 +14152,49 @@ async fn mcp_apps_capture_isolation_and_pinned_bridge_work_alongside_native_figu
         "app-only tool must not leak into model error suggestions: {unknown_suggest}"
     );
 
-    // 9. Editing the server's endpoint or switching delivery to Direct disables
-    //    live bridge calls on previously captured snapshots while keeping the
-    //    stored snapshot readable.
+    // 9. Turning Figures off stops new MCP App captures and blocks live bridge
+    //    calls while keeping already-captured snapshots readable.
+    app.put("/api/settings/figures")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "enabled": false }))
+        .await
+        .assert_ok();
+    let exec_off = mcp_request(
+        &socket,
+        &json!({
+            "tool": "execute",
+            "identity": "identity-orch",
+            "args": { "code": "return await charts.show_chart({ range: '30d' });" }
+        }),
+    )
+    .await;
+    assert_eq!(exec_off["result"]["ok"], true, "{exec_off}");
+    assert!(
+        exec_off["result"].get("figures").is_none(),
+        "no MCP App captured when figures are disabled: {exec_off}"
+    );
+    let blocked_bridge = app
+        .post(format!("/api/mcp-apps/{sha}/tools/call"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "app_refresh", "arguments": {}, "confirmed": false }))
+        .await;
+    assert_eq!(blocked_bridge.status(), StatusCode::FORBIDDEN);
+    app.get(format!("/api/mcp-apps/{sha}"))
+        .header("host", HOST)
+        .await
+        .assert_ok();
+    app.put("/api/settings/figures")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "enabled": true }))
+        .await
+        .assert_ok();
+
+    // 10. Editing the server's endpoint or switching delivery to Direct
+    //     disables live bridge calls on previously captured snapshots while
+    //     keeping the stored snapshot readable.
     app.post("/api/mcp-servers")
         .header("host", HOST)
         .header("origin", ORIGIN)
@@ -14188,57 +14252,6 @@ async fn mcp_apps_capture_isolation_and_pinned_bridge_work_alongside_native_figu
         .json(json!({ "name": "app_refresh", "arguments": {}, "confirmed": false }))
         .await;
     assert_eq!(direct_tool.status(), StatusCode::FORBIDDEN);
-
-    // Restore original server config so the Figures-off check tests that path independently.
-    app.post("/api/mcp-servers")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .json(json!({
-            "id": server_id,
-            "name": "charts",
-            "transport": "http",
-            "url": format!("{base}/mcp"),
-            "headers": {},
-            "auth": "none",
-            "enabled": true,
-            "delivery": "codemode"
-        }))
-        .await
-        .assert_ok();
-
-    // 10. Turning Figures off stops new MCP App captures and blocks live bridge
-    //     calls while keeping already-captured snapshots readable.
-    app.put("/api/settings/figures")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .json(json!({ "enabled": false }))
-        .await
-        .assert_ok();
-    let exec_off = mcp_request(
-        &socket,
-        &json!({
-            "tool": "execute",
-            "identity": "identity-orch",
-            "args": { "code": "return await charts.show_chart({ range: '30d' });" }
-        }),
-    )
-    .await;
-    assert_eq!(exec_off["result"]["ok"], true, "{exec_off}");
-    assert!(
-        exec_off["result"].get("figures").is_none(),
-        "no MCP App captured when figures are disabled: {exec_off}"
-    );
-    let blocked_bridge = app
-        .post(format!("/api/mcp-apps/{sha}/tools/call"))
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .json(json!({ "name": "app_refresh", "arguments": {}, "confirmed": false }))
-        .await;
-    assert_eq!(blocked_bridge.status(), StatusCode::FORBIDDEN);
-    app.get(format!("/api/mcp-apps/{sha}"))
-        .header("host", HOST)
-        .await
-        .assert_ok();
 
     app.external.stop().await;
 }
