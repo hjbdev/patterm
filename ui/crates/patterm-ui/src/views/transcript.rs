@@ -2728,7 +2728,11 @@ pub fn mention_pill_style(chip: &crate::state::conversation::MentionChip) -> Pil
 
 /// The chip `mention_pill_style` draws, as an element for an inline box: Markdown replies
 /// place it in a slot sized to its label (`MentionChip.vue`: `px-1.5 gap-1`, `h-3.5` icon).
-fn mention_chip_el(chip: &crate::state::conversation::MentionChip, font: TextStyle) -> (El, f32) {
+fn mention_chip_el(
+    chip: &crate::state::conversation::MentionChip,
+    font: TextStyle,
+    key: String,
+) -> (El, f32) {
     let font = TextStyle {
         weight: 500.0,
         ..font
@@ -2744,7 +2748,7 @@ fn mention_chip_el(chip: &crate::state::conversation::MentionChip, font: TextSty
         };
     let glyph = chip_glyph(chip);
     let (bg, fg) = (style_bg(chip), style_fg(chip));
-    let el = row()
+    let mut el = row()
         .w(width.ceil())
         .h(20.0)
         .px(6.0)
@@ -2754,6 +2758,20 @@ fn mention_chip_el(chip: &crate::state::conversation::MentionChip, font: TextSty
         .fill(bg)
         .child(icon(glyph, 14.0).color(fg))
         .child(text(chip.name.clone()).font(font).color(fg).single_line());
+    if let Some(target) = chip.link.clone() {
+        el = el
+            .key(key)
+            .role("button")
+            .label(chip.name.clone())
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .hover_fill(style_hover_bg(chip))
+            .press_scale(0.97)
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.open_mention(&target);
+            });
+    }
     (el, width.ceil())
 }
 
@@ -2776,6 +2794,16 @@ fn style_bg(chip: &crate::state::conversation::MentionChip) -> Color {
     }
 }
 
+fn style_hover_bg(chip: &crate::state::conversation::MentionChip) -> Color {
+    use crate::state::conversation::ChipTone;
+    let c = ds::c();
+    match chip.tone {
+        ChipTone::Live => c.mention_hover_bg,
+        ChipTone::Ended => c.mention_ended_hover_bg,
+        ChipTone::Launch => c.mention_launch_bg,
+    }
+}
+
 fn style_fg(chip: &crate::state::conversation::MentionChip) -> Color {
     use crate::state::conversation::ChipTone;
     let c = ds::c();
@@ -2790,7 +2818,7 @@ fn style_fg(chip: &crate::state::conversation::MentionChip) -> Color {
 /// Text in links and code stays as written. While the reply streams, a process ID at the very
 /// end of its text may still be gaining digits, so it waits (`holdTrailing`). Replies without
 /// a known token keep Rune's plain, fully cached Markdown.
-fn with_mentions(
+pub(crate) fn with_mentions(
     md: rune_kit::Markdown,
     body: &str,
     state: Option<&AppState>,
@@ -2817,6 +2845,7 @@ fn with_mentions(
         chip.name.hash(&mut hasher);
         (chip.tone as u8).hash(&mut hasher);
         chip.harness.hash(&mut hasher);
+        chip.link.hash(&mut hasher);
     }
     let key = hasher.finish();
     md.on_inline_text(move |ictx, content| {
@@ -2833,7 +2862,8 @@ fn with_mentions(
                 if held {
                     continue;
                 }
-                let (el, width) = mention_chip_el(chip, ictx.font());
+                let chip_key = format!("mention-chip-{}", range.start);
+                let (el, width) = mention_chip_el(chip, ictx.font(), chip_key);
                 let slot = rune::InlineBox::new(width, 20.0).align(rune::InlineAlign::Middle);
                 // The chip's own text names it; copying keeps the token.
                 out.push_inline_box(
@@ -2846,6 +2876,8 @@ fn with_mentions(
     .on_inline_text_key(key)
 }
 
+const MENTION_LINK_PREFIX: &str = "patterm-mention:";
+
 /// A sent prompt's text with its process IDs and launch tokens as named pills (`MentionPart`).
 /// Without the app state (bot and history views), the text shows as written.
 fn mention_text(body: &str, ctx: &Ctx<'_>) -> El {
@@ -2853,12 +2885,71 @@ fn mention_text(body: &str, ctx: &Ctx<'_>) -> El {
         return message_text::message_text(body, ctx.mobile);
     };
     let display = state.mention_display(body);
-    message_text::message_text(&display.text, ctx.mobile).pills(
+    if display.chips.is_empty() {
+        return message_text::message_text(&display.text, ctx.mobile);
+    }
+    let mut label = text(display.text.clone());
+    let mut url_spans = Vec::new();
+    for (range, url) in message_text::url_ranges(&display.text) {
+        if display
+            .chips
+            .iter()
+            .any(|(chip_range, _)| chip_range.start < range.end && range.start < chip_range.end)
+        {
+            continue;
+        }
+        label = label.link(rune::Link::new(range.clone(), url.to_owned()));
+        url_spans.push(rune::Span::new(range.start, range.end).underline(ds::c().primary));
+    }
+    let has_urls = !url_spans.is_empty();
+    if has_urls {
+        label = label.spans(url_spans);
+    }
+    label = label.pills(
         display
             .chips
             .iter()
             .map(|(range, chip)| (range.clone(), mention_pill_style(chip))),
-    )
+    );
+    let mut targets = Vec::new();
+    for (range, chip) in &display.chips {
+        if let Some(target) = &chip.link {
+            let id = format!("{MENTION_LINK_PREFIX}{}", targets.len());
+            targets.push(target.clone());
+            label = label.link(
+                rune::Link::new(range.clone(), id)
+                    .role("button")
+                    .label(chip.name.clone())
+                    .hover(rune::LinkPaint::new().bg(style_hover_bg(chip))),
+            );
+        }
+    }
+    if targets.is_empty() && !has_urls {
+        return label;
+    }
+    label = label.on_link(move |st: &mut AppState, id, tx| {
+        if let Some(index) =
+            id.strip_prefix(MENTION_LINK_PREFIX).and_then(|raw| raw.parse::<usize>().ok())
+        {
+            if tx.button() == rune::PointerButton::Middle {
+                return;
+            }
+            if let Some(target) = targets.get(index) {
+                tx.instant();
+                st.open_mention(target);
+            }
+            return;
+        }
+        message_text::open_link(st, id, tx);
+    });
+    if has_urls && (ctx.mobile || cfg!(target_os = "android")) {
+        label = label.on_link_secondary(|st: &mut AppState, id, press, tx| {
+            if !id.starts_with(MENTION_LINK_PREFIX) {
+                message_text::show_link(st, id, press, tx);
+            }
+        });
+    }
+    label
 }
 
 fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
@@ -5292,5 +5383,299 @@ mod tests {
             let [x, _, w, _] = rect(&rt, "tool-lines-r1-1");
             assert!(x + w <= width + 0.5);
         }
+    }
+
+    #[test]
+    fn clicking_and_tapping_mention_chips_opens_agents_bots_and_running_terminals() {
+        use crate::state::Tab;
+        use crate::state::shell::MobileSection;
+        use crate::state::types::{MobileScreen, ProcessEntry};
+        use rune::TouchPhase;
+
+        let setup = |state: &mut AppState| {
+            let mut other_proj = state.projects[0].clone();
+            other_proj.id = "proj_other".into();
+            other_proj.name = "Other".into();
+            state.projects.push(other_proj);
+
+            let home_proj = state.projects[0].id.clone();
+            state.selected_project_id = Some(home_proj.clone());
+            state.selected_session_id = Some(state.sessions[0].id.clone());
+            state.sessions[0].process_id = "process_1".into();
+
+            let mut live_agent = state.sessions[1].clone();
+            live_agent.id = "sess_live".into();
+            live_agent.project_id = home_proj.clone();
+            live_agent.process_id = "process_10".into();
+            live_agent.title = "Live reviewer".into();
+            live_agent.status = "running".into();
+
+            let mut ended_agent = state.sessions[1].clone();
+            ended_agent.id = "sess_ended".into();
+            ended_agent.project_id = home_proj.clone();
+            ended_agent.process_id = "process_11".into();
+            ended_agent.title = "Ended reviewer".into();
+            ended_agent.status = "exited".into();
+
+            let mut other_agent = state.sessions[1].clone();
+            other_agent.id = "sess_other".into();
+            other_agent.project_id = "proj_other".into();
+            other_agent.process_id = "process_12".into();
+            other_agent.title = "Check https://example.com/pr/1".into();
+            other_agent.status = "running".into();
+
+            state.sessions.extend([live_agent, ended_agent, other_agent]);
+
+            let bot = state
+                .bots
+                .bots
+                .iter_mut()
+                .find(|b| b.id == "assistant")
+                .expect("demo assistant bot");
+            bot.process_id = Some("process_13".into());
+
+            state.processes.push(ProcessEntry {
+                id: "process_14".into(),
+                owner_process_id: None,
+                project_id: "proj_other".into(),
+                name: "dev-server".into(),
+                command: "pnpm dev".into(),
+                status: "running".into(),
+                activity: crate::activity::AgentActivity::Working,
+                pty_process_id: "pty_14".into(),
+                worktree_id: None,
+                host: None,
+            });
+            state.processes.push(ProcessEntry {
+                id: "process_15".into(),
+                owner_process_id: None,
+                project_id: home_proj,
+                name: "stopped-job".into(),
+                command: "cargo test".into(),
+                status: "exited".into(),
+                activity: crate::activity::AgentActivity::Dead,
+                pty_process_id: "pty_15".into(),
+                worktree_id: None,
+                host: None,
+            });
+        };
+
+        let find_button = |rt: &Runtime<AppState>, label: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.role == "button"
+                        && e.label.as_deref() == Some(label)
+                        && e.rect[2] > 0.0
+                })
+                .map(|e| e.rect)
+        };
+        let click_rect = |rt: &mut Runtime<AppState>, r: [f32; 4]| {
+            let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+            rt.pointer_move(cx, cy);
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            settle(rt);
+        };
+        let tap_rect = |rt: &mut Runtime<AppState>, r: [f32; 4]| {
+            let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+            rt.touch(1, TouchPhase::Started, cx, cy, 1.0);
+            rt.frame(1.0 / 60.0);
+            rt.touch(1, TouchPhase::Ended, cx, cy, 1.05);
+            settle(rt);
+        };
+
+        let load_fonts = |rt: &mut Runtime<AppState>| {
+            for &font in rune_theme_opencode::FONTS {
+                rt.add_font(font);
+            }
+            let (sans, mono) = rune_theme_opencode::FAMILIES;
+            rt.set_font_families(sans, mono);
+        };
+
+        let body = "Ask process_10, process_11, process_12, process_13, process_14, process_15, [patterm_preset:Opus deep] and https://example.com";
+
+        let user_row = ChatRow {
+            id: "u1".into(),
+            role: Role::User,
+            kind: MessageKind::Text,
+            text: body.into(),
+            ..ChatRow::default()
+        };
+        let reset = |rt: &mut Runtime<AppState>, row: &ChatRow| {
+            let row = row.clone();
+            rt.update(move |s, _| {
+                s.tab = Tab::Conversation;
+                s.selected_project_id = Some(s.projects[0].id.clone());
+                s.selected_session_id = Some(s.sessions[0].id.clone());
+                s.messages = vec![row];
+            });
+            settle(rt);
+        };
+
+        // 1. User message mention pills + URL links.
+        let mut rt = runtime(vec![user_row.clone()]);
+        load_fonts(&mut rt);
+        rt.update(|s, _| setup(s));
+        settle(&mut rt);
+
+        assert!(
+            find_button(&rt, "stopped-job").is_none(),
+            "ended terminal is not a link"
+        );
+        assert!(find_button(&rt, "Opus deep").is_none(), "launch chip is not a link");
+
+        let r_live = find_button(&rt, "Live reviewer").expect("live agent pill link");
+        click_rect(&mut rt, r_live);
+        assert_eq!(rt.state.tab, Tab::Conversation);
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_live"));
+
+        reset(&mut rt, &user_row);
+        let r_ended = find_button(&rt, "Ended reviewer").expect("ended agent pill link");
+        click_rect(&mut rt, r_ended);
+        assert_eq!(rt.state.tab, Tab::Conversation);
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_ended"));
+
+        // Agent whose title contains an https:// URL stays a mention link, not an external URL.
+        reset(&mut rt, &user_row);
+        let r_other =
+            find_button(&rt, "Check https://example.com/pr/1").expect("cross-project agent pill");
+        click_rect(&mut rt, r_other);
+        assert_eq!(rt.state.tab, Tab::Conversation);
+        assert_eq!(rt.state.selected_project_id.as_deref(), Some("proj_other"));
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_other"));
+
+        reset(&mut rt, &user_row);
+        let r_bot = find_button(&rt, "Patterm Assistant").expect("bot pill link");
+        click_rect(&mut rt, r_bot);
+        assert_eq!(rt.state.tab, Tab::Bots);
+        assert_eq!(rt.state.bots.selected_bot_id.as_deref(), Some("assistant"));
+
+        reset(&mut rt, &user_row);
+        let r_term = find_button(&rt, "dev-server").expect("running terminal pill link");
+        click_rect(&mut rt, r_term);
+        assert_eq!(rt.state.tab, Tab::Terminal);
+        assert_eq!(rt.state.selected_project_id.as_deref(), Some("proj_other"));
+        assert_eq!(rt.state.selected_pty_id.as_deref(), Some("pty_14"));
+
+        // Mobile touch tap and secondary-press isolation for user pills vs external URLs.
+        let mut phone = phone_runtime(vec![ChatRow {
+            id: "u-phone".into(),
+            role: Role::User,
+            kind: MessageKind::Text,
+            text: "Check process_10 and https://example.com".into(),
+            ..ChatRow::default()
+        }]);
+        load_fonts(&mut phone);
+        phone.update(|s, _| {
+            setup(s);
+            s.mobile_screen = MobileScreen::Detail;
+        });
+        settle(&mut phone);
+        let r_mention = find_button(&phone, "Live reviewer").expect("mobile mention pill");
+        let (mx, my) = (r_mention[0] + r_mention[2] * 0.5, r_mention[1] + r_mention[3] * 0.5);
+        phone.secondary_down(mx, my);
+        phone.secondary_up(mx, my);
+        settle(&mut phone);
+        assert_eq!(
+            phone.state.link_menu, None,
+            "mention pill must not open URL link sheet"
+        );
+        let r_url = phone
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting && e.role == "link" && e.key.as_deref() == Some("https://example.com")
+            })
+            .expect("standalone URL link")
+            .rect;
+        let (ux, uy) = (r_url[0] + r_url[2] * 0.5, r_url[1] + r_url[3] * 0.5);
+        phone.secondary_down(ux, uy);
+        phone.secondary_up(ux, uy);
+        settle(&mut phone);
+        assert_eq!(phone.state.link_menu.as_deref(), Some("https://example.com"));
+        phone.update(|s, _| s.link_menu = None);
+        settle(&mut phone);
+        tap_rect(&mut phone, r_mention);
+        assert_eq!(phone.state.selected_session_id.as_deref(), Some("sess_live"));
+        assert_eq!(phone.state.mobile_screen, MobileScreen::Detail);
+        assert_eq!(phone.state.shell.mobile_section, MobileSection::Threads);
+
+        // 2. Assistant reply Markdown inline mention chips.
+        let reply_row = ChatRow {
+            id: "a1".into(),
+            role: Role::Assistant,
+            kind: MessageKind::Text,
+            text: body.into(),
+            ..ChatRow::default()
+        };
+        let mut rt = runtime(vec![reply_row.clone()]);
+        load_fonts(&mut rt);
+        rt.update(|s, _| setup(s));
+        settle(&mut rt);
+
+        assert!(
+            find_button(&rt, "stopped-job").is_none(),
+            "ended terminal chip is inert"
+        );
+        assert!(find_button(&rt, "Opus deep").is_none(), "launch chip is inert");
+
+        let r_live = find_button(&rt, "Live reviewer").expect("reply live agent chip");
+        click_rect(&mut rt, r_live);
+        assert_eq!(rt.state.tab, Tab::Conversation);
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_live"));
+
+        reset(&mut rt, &reply_row);
+        let r_other =
+            find_button(&rt, "Check https://example.com/pr/1").expect("reply other-project chip");
+        click_rect(&mut rt, r_other);
+        assert_eq!(rt.state.selected_project_id.as_deref(), Some("proj_other"));
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_other"));
+
+        reset(&mut rt, &reply_row);
+        let r_bot = find_button(&rt, "Patterm Assistant").expect("reply bot chip");
+        click_rect(&mut rt, r_bot);
+        assert_eq!(rt.state.tab, Tab::Bots);
+        assert_eq!(rt.state.bots.selected_bot_id.as_deref(), Some("assistant"));
+
+        reset(&mut rt, &reply_row);
+        let r_term = find_button(&rt, "dev-server").expect("reply running terminal chip");
+        click_rect(&mut rt, r_term);
+        assert_eq!(rt.state.tab, Tab::Terminal);
+        assert_eq!(rt.state.selected_project_id.as_deref(), Some("proj_other"));
+        assert_eq!(rt.state.selected_pty_id.as_deref(), Some("pty_14"));
+
+        // When a running terminal exits, Markdown cache key invalidates and the chip turns inert.
+        reset(&mut rt, &reply_row);
+        rt.update(|s, _| {
+            if let Some(p) = s.processes.iter_mut().find(|p| p.id == "process_14") {
+                p.status = "exited".into();
+            }
+        });
+        settle(&mut rt);
+        assert!(
+            find_button(&rt, "dev-server").is_none(),
+            "exited terminal must stop acting as a button"
+        );
+
+        // Mobile touch tap on an assistant reply mention chip.
+        let mut phone = phone_runtime(vec![ChatRow {
+            id: "a-phone".into(),
+            role: Role::Assistant,
+            kind: MessageKind::Text,
+            text: "See process_10 for the diff.".into(),
+            ..ChatRow::default()
+        }]);
+        load_fonts(&mut phone);
+        phone.update(|s, _| {
+            setup(s);
+            s.mobile_screen = MobileScreen::Detail;
+        });
+        settle(&mut phone);
+        let r_reply_chip = find_button(&phone, "Live reviewer").expect("mobile reply chip");
+        tap_rect(&mut phone, r_reply_chip);
+        assert_eq!(phone.state.selected_session_id.as_deref(), Some("sess_live"));
+        assert_eq!(phone.state.mobile_screen, MobileScreen::Detail);
     }
 }

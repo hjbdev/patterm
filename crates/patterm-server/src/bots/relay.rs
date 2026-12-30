@@ -80,6 +80,7 @@ pub struct Relay {
     flushing: Mutex<HashSet<String>>,
     flush_again: Mutex<HashSet<String>>,
     seen_mcp_events: Mutex<VecDeque<String>>,
+    in_flight_mcp_events: Mutex<HashSet<String>>,
 }
 
 struct Recent {
@@ -384,13 +385,13 @@ impl Relay {
             "mcp-event:{}:{}:{}",
             event.server_id, event.name, event.event_id
         );
-        if self.mcp_event_seen(&dedupe_key) {
+        let Some(_in_flight) = self.claim_mcp_event(&dedupe_key) else {
             return Ok(patterm_protocol::agents::AgentSent {
                 delivery: DeliveryOutcome::Dropped,
                 message_id: None,
                 error: None,
             });
-        }
+        };
         let Some(bot) = settings::bot(&app.db, ASSISTANT_BOT_ID).await? else {
             return Ok(patterm_protocol::agents::AgentSent {
                 delivery: DeliveryOutcome::Dropped,
@@ -475,10 +476,34 @@ impl Relay {
         );
         let sent = app
             .agents
-            .send_scoped(app, &process_id, &prompt, vec![scope], None)
+            .send(
+                app,
+                &process_id,
+                agents::prompts::Resolved {
+                    text: prompt,
+                    source_scopes: vec![scope],
+                    bot_turn_origin: Some(crate::bots::presence::TurnOrigin::Background),
+                    external_event: true,
+                    ..agents::prompts::Resolved::default()
+                },
+            )
             .await?;
         self.record_mcp_event(&dedupe_key);
         Ok(sent)
+    }
+
+    fn claim_mcp_event<'a>(&'a self, key: &str) -> Option<InFlightMcpEvent<'a>> {
+        if self.mcp_event_seen(key) {
+            return None;
+        }
+        let mut in_flight = lock(&self.in_flight_mcp_events);
+        if self.mcp_event_seen(key) || !in_flight.insert(key.to_owned()) {
+            return None;
+        }
+        Some(InFlightMcpEvent {
+            relay: self,
+            key: key.to_owned(),
+        })
     }
 
     fn mcp_event_seen(&self, key: &str) -> bool {
@@ -1452,6 +1477,17 @@ pub async fn record_message_sent(
     }
     .append(db)
     .await
+}
+
+struct InFlightMcpEvent<'a> {
+    relay: &'a Relay,
+    key: String,
+}
+
+impl Drop for InFlightMcpEvent<'_> {
+    fn drop(&mut self) {
+        lock(&self.relay.in_flight_mcp_events).remove(&self.key);
+    }
 }
 
 fn format_mcp_event(event: &ExternalEvent) -> (String, String) {

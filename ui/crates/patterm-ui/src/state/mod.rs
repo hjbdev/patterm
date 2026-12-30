@@ -4447,6 +4447,13 @@ mod tests {
         s.open_mobile_section(MobileSection::Threads);
         s.select_session(&session.id);
         assert_eq!(s.subscribed_agent_process.as_ref(), Some(&session.process_id));
+        s.conversation.observing = false;
+        s.open_mention(&conversation::MentionLink::Bot("assistant".into()));
+        assert!(s.subscribed_agent_process.is_none());
+        assert!(!s.conversation_controlling());
+        s.open_mobile_section(MobileSection::Threads);
+        s.select_session(&session.id);
+        assert_eq!(s.subscribed_agent_process.as_ref(), Some(&session.process_id));
         s.open_tab(Tab::ProjectPages);
         s.open_mobile_section(MobileSection::Projects);
         assert!(s.subscribed_agent_process.is_none());

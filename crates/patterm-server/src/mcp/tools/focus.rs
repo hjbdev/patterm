@@ -99,6 +99,21 @@ async fn items(call: Call, args: ItemsArgs) -> AppResult<Value> {
         offset,
     )
     .await?;
+    if listed.items.iter().any(|item| {
+        item.dedupe_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("mcp-event:"))
+    }) && let Some(process_id) = call.caller.process_id.as_deref()
+    {
+        call.app
+            .bots
+            .mark_external_context(&call.app.db, &bot_id, process_id)
+            .await;
+        call.app
+            .auto_permissions
+            .broker
+            .on_turn_boundary(&call.caller.session_id);
+    }
     let focus = inbox::focus(&call.app.db, &bot_id).await?;
     let pending = if args.digest_id.is_some() {
         inbox::list(&call.app.db, &bot_id, None, 0, 0).await?.total

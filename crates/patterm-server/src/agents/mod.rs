@@ -663,6 +663,11 @@ impl Agents {
         snapshot: bool,
         preserve_attention: bool,
     ) -> AppResult<()> {
+        if matches!(activity, "idle" | "error") {
+            app.bots
+                .finish_pending_external_clear(&app.db, process_id)
+                .await;
+        }
         let previous: Option<String> = sqlx::query_scalar(
             "select activity from processes where id = ? and status = 'running' and activity != ?",
         )
@@ -1197,12 +1202,13 @@ impl Agents {
         struct SessionMeta {
             harness: String,
             session_role: String,
+            bot_id: Option<String>,
             placement: String,
             cwd: Option<String>,
             project_name: Option<String>,
         }
         let meta = sqlx::query_as::<_, SessionMeta>(
-            "select s.harness, s.session_role, s.placement, coalesce(s.cwd, p.cwd) as cwd, pr.name as project_name
+            "select s.harness, s.session_role, s.bot_id, s.placement, coalesce(s.cwd, p.cwd) as cwd, pr.name as project_name
              from sessions s
              left join processes p on p.id = s.process_id
              left join projects pr on pr.id = s.project_id
@@ -1219,6 +1225,10 @@ impl Agents {
         if meta.placement == "sandbox" {
             return;
         }
+        let untrusted_external_context = app
+            .bots
+            .has_external_context(&app.db, meta.bot_id.as_deref(), process_id)
+            .await;
         let worktrees: Vec<String> = sqlx::query_scalar(
             "select w.path from session_worktrees sw
              join worktrees w on w.id = sw.worktree_id
@@ -1237,6 +1247,7 @@ impl Agents {
             meta.cwd.as_deref().unwrap_or_default(),
             meta.project_name.as_deref().unwrap_or_default(),
             &worktrees,
+            untrusted_external_context,
             &settings,
             snapshot,
         );

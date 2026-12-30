@@ -1085,7 +1085,7 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, touch: bool) -> El {
     } else {
         column = column.children(rows.iter().map(|row| {
             let message = &messages[row.index];
-            let el = feed_row(message, row, &md_style, s.shell.copied_key(), mobile, touch);
+            let el = feed_row(s, message, row, &md_style, s.shell.copied_key(), mobile, touch);
             if s.bots.arrival.as_deref() == Some(message.key()) {
                 motion::reveal(el, 5.0)
             } else {
@@ -1276,6 +1276,7 @@ fn attachment_chips(m: &BotMessage) -> Option<El> {
 }
 
 fn feed_row(
+    s: &AppState,
     m: &BotMessage,
     row_info: &FeedRow,
     md: &MarkdownStyle,
@@ -1313,7 +1314,11 @@ fn feed_row(
             .fill(c.composer_bg)
             .child(
                 with_code_copy(
-                    message_text::markdown(&m.message.text, mobile),
+                    transcript::with_mentions(
+                        message_text::markdown(&m.message.text, mobile),
+                        &m.message.text,
+                        Some(s),
+                    ),
                     &m.message.text,
                     format!("bot-msg-{key}"),
                     copied_key,
@@ -3057,5 +3062,80 @@ mod tests {
         settle(&mut rt);
         assert!(!live_key(&rt, "bot-control-banner"));
         assert!(live_key(&rt, "bot-stop-btn"));
+    }
+
+    #[test]
+    fn bot_reply_mentions_link_to_their_conversation_using_the_bots_host() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Bots;
+        state.bots.selected_bot_id = Some("assistant".into());
+        state.bots.picker_open = false;
+        let target_session = state.sessions[1].id.clone();
+        let target_title = state.sessions[1].title.clone();
+        state.sessions[1].process_id = "process_21".into();
+        state.bots.conversations.insert("assistant".into(), Vec::new());
+        state.bots_on_server_push(
+            "assistant-event",
+            serde_json::json!({
+                "type": "message",
+                "message": {
+                    "id": "bot_m1",
+                    "botId": "assistant",
+                    "role": "assistant",
+                    "channel": "patterm",
+                    "text": "Checked with process_21.",
+                    "metadata": {},
+                    "createdAt": "2026-12-30T19:00:00Z"
+                }
+            }),
+        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        let chip = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.role == "button"
+                    && e.label.as_deref() == Some(target_title.as_str())
+            })
+            .expect("bot reply mention chip button");
+        let [x, y, w, h] = chip.rect;
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+
+        assert_eq!(rt.state.tab, Tab::Conversation);
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some(target_session.as_str()));
+
+        // A paired-host bot qualifies unqualified process IDs against its own host, not the active thread's.
+        rt.update(|s, _| {
+            let mut remote_session = s.sessions[1].clone();
+            remote_session.id = "mac-studio:sess_7".into();
+            remote_session.process_id = "mac-studio:process_7".into();
+            remote_session.title = "Mac worker".into();
+            remote_session.host = Some("mac-studio".into());
+            s.sessions.push(remote_session);
+
+            let mut remote_bot = s.bots.bots[0].clone();
+            remote_bot.id = "mac-studio:bot_scout".into();
+            remote_bot.name = "Scout".into();
+            remote_bot.host = Some("mac-studio".into());
+            remote_bot.remote = true;
+            s.bots.bots.push(remote_bot);
+
+            s.tab = Tab::Bots;
+            s.bots.selected_bot_id = Some("mac-studio:bot_scout".into());
+        });
+        let chip = rt.state.mention_chip("process_7").expect("paired-host bot resolves local ID");
+        assert_eq!(chip.name, "Mac worker");
+        assert_eq!(
+            chip.link,
+            Some(crate::state::conversation::MentionLink::Session(
+                "mac-studio:sess_7".into()
+            ))
+        );
     }
 }

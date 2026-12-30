@@ -110,7 +110,7 @@ impl Agents {
             let sent = accepted(&row.message_id);
             let refused;
             let outcome = match &result {
-                Ok(()) => Settled::Accepted(&sent),
+                Ok(_) => Settled::Accepted(&sent),
                 Err(Failed::Uncertain(error)) => Settled::Unconfirmed(error),
                 Err(Failed::Busy(_)) => Settled::Held(row.error.as_deref()),
                 Err(Failed::Rejected(error)) => {
@@ -121,8 +121,8 @@ impl Agents {
             };
             settle_held(&app.db, process_id, &row.message_id, outcome).await?;
             match result {
-                Ok(()) => {
-                    self.admitted(app, process_id, &resolved).await;
+                Ok(was_active) => {
+                    self.admitted(app, process_id, &resolved, was_active).await;
                     if row.turn_kind == "send" {
                         self.queue_changed(app, process_id).await;
                     }

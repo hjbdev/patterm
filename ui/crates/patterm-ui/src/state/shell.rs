@@ -4594,6 +4594,9 @@ impl AppState {
         self.shell.bot_picker_open = false;
         self.shell.mobile_section = MobileSection::Bots;
         self.tab = Tab::Bots;
+        if self.passive_library() && self.subscribed_agent_process.is_some() {
+            self.release_visible_agent();
+        }
         self.enter_mobile_detail();
     }
 

@@ -113,6 +113,8 @@ pub struct Colors {
     // ── Borderless Mention Washes (`MentionChip.vue`) ────────────────────────
     /// `color.alpha.mention-live-bg` — `#C084FC` @ 15% (`bg-purple-400/15`, BORDERLESS)
     pub mention_bg: Color,
+    /// Hover fill for a live openable mention (`hover:bg-purple-400/25`)
+    pub mention_hover_bg: Color,
     /// `color.mention.live-fg` — `#E9D5FF` (`text-purple-200`)
     pub mention_fg: Color,
     /// `color.alpha.mention-launch-bg` — `#FB923C` @ 15% (`bg-orange-400/15`, BORDERLESS)
@@ -121,6 +123,8 @@ pub struct Colors {
     pub mention_launch_fg: Color,
     /// Ended mention fill — `#FAFAFA` @ 6% (BORDERLESS)
     pub mention_ended_bg: Color,
+    /// Hover fill for an ended openable mention (`hover:bg-foreground/10`)
+    pub mention_ended_hover_bg: Color,
     /// Compatibility alias (strictly transparent — `MentionChip` has NO border!)
     pub mention_border: Color,
     /// Compatibility alias — monochrome white (`#FAFAFA`), NEVER blue!
@@ -192,10 +196,12 @@ pub fn c() -> &'static Colors {
         status_ring_idle: c_hex("#d4d4d8").alpha(0.22),
 
         mention_bg: c_hex("#c084fc").alpha(0.15),
+        mention_hover_bg: c_hex("#c084fc").alpha(0.25),
         mention_fg: c_hex("#e9d5ff"),
         mention_launch_bg: c_hex("#fb923c").alpha(0.15),
         mention_launch_fg: c_hex("#fed7aa"),
         mention_ended_bg: c_hex("#fafafa").alpha(0.06),
+        mention_ended_hover_bg: c_hex("#fafafa").alpha(0.10),
         mention_border: Color::TRANSPARENT,
         accent_blue: c_hex("#fafafa"),
     })

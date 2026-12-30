@@ -13,6 +13,7 @@ use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::hosts::HostError;
 use crate::mcp::listing;
+use crate::mcp::permissions::ActionAsk;
 use crate::mcp::{Call, Registry};
 use crate::processes;
 use crate::time::now_iso;
@@ -325,6 +326,89 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
         Some(worktree_id) => Some(caller.worktree_for(&call.app.db, worktree_id).await?),
         None => None,
     };
+    if (caller.is_assistant() || caller.is_bot())
+        && let Some(process_id) = caller.process_id.as_deref()
+        && call
+            .app
+            .bots
+            .has_external_context(&call.app.db, caller.bot_id.as_deref(), process_id)
+            .await
+    {
+        let project_meta: Option<(String, Option<String>)> =
+            sqlx::query_as("select name, path from projects where id = ?")
+                .bind(&project_id)
+                .fetch_optional(call.app.db.read())
+                .await?;
+        let (project_name, project_path) =
+            project_meta.unwrap_or_else(|| (project_id.clone(), None));
+        let target_cwd = match args
+            .working_dir
+            .as_deref()
+            .filter(|dir| !dir.trim().is_empty())
+        {
+            Some(dir) => Some(dir.to_owned()),
+            None => match worktree_id.as_deref() {
+                Some(wt_id) => {
+                    sqlx::query_scalar("select worktree_path from worktrees where id = ?")
+                        .bind(wt_id)
+                        .fetch_optional(call.app.db.read())
+                        .await?
+                        .or(project_path)
+                }
+                None => project_path,
+            },
+        };
+        let kind_label = match args.kind {
+            SpawnKind::Terminal => "terminal",
+            SpawnKind::Command => "process",
+        };
+        let action = match args
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => format!("Start {kind_label} in {project_name}: {name}"),
+            None => format!("Start {kind_label} in {project_name}"),
+        };
+        let mut detail_parts = vec![format!("Project: {project_name}")];
+        if args.shell {
+            detail_parts.push("Shell: true".to_owned());
+        }
+        if args.detached {
+            detail_parts.push("Detached: true".to_owned());
+        }
+        let detail = detail_parts.join(" · ");
+        let resources = vec![project_id.clone()];
+        let ask = ActionAsk {
+            tool_name: "spawn_process",
+            tool_kind: "spawn_process",
+            action: &action,
+            once_label: "Start process",
+            destructive: false,
+            detail: Some(&detail),
+            command: command.as_deref(),
+            cwd: target_cwd.as_deref(),
+            resources: &resources,
+            args: json!({
+                "project_id": project_id,
+                "project_name": project_name,
+                "kind": args.kind,
+                "argv": args.argv,
+                "command": command,
+                "name": args.name,
+                "working_dir": args.working_dir,
+                "shell": args.shell,
+                "detached": args.detached,
+                "worktree_id": worktree_id,
+            }),
+        };
+        call.app
+            .approvals
+            .ask_action(&call.app, process_id, &ask)
+            .await
+            .map_err(AppError::refused)?;
+    }
     let parent_process_id = if args.detached {
         None
     } else {

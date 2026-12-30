@@ -880,7 +880,15 @@ pub enum ChipTone {
     Launch,
 }
 
-/// What a mention token shows as: its name, tone and leading icon.
+/// Where pressing a mention chip navigates (`ProcessMention.vue` `open`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MentionLink {
+    Session(String),
+    Bot(String),
+    Process { project_id: String, pty_id: String },
+}
+
+/// What a mention token shows as: its name, tone, leading icon, and optional link target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MentionChip {
     pub name: String,
@@ -889,6 +897,8 @@ pub struct MentionChip {
     pub harness: Option<String>,
     /// An agent or bot, as opposed to a process such as a shell.
     pub agent: bool,
+    /// Destination opened on click/tap (`None` for launch tokens and ended terminals).
+    pub link: Option<MentionLink>,
 }
 
 /// Message text with each resolved token replaced by its chip's name, and where the chips are.
@@ -1665,6 +1675,7 @@ impl AppState {
             tone: ChipTone::Launch,
             harness: harness.map(|h| h.as_str().to_owned()),
             agent: true,
+            link: None,
         }
     }
 
@@ -1676,6 +1687,16 @@ impl AppState {
                 Some((token.to_owned(), crate::views::transcript::mention_pill_style(&chip)))
             })
             .collect()
+    }
+
+    fn mention_context_host(&self) -> Option<String> {
+        if self.tab == super::Tab::Bots {
+            return self.bots.selected().and_then(|b| b.host.clone());
+        }
+        match self.mention_target() {
+            MentionTarget::Hero => self.launch_target_host(),
+            MentionTarget::Composer => self.active_session().and_then(|s| s.host.clone()),
+        }
     }
 
     /// `ProcessMention` / `launchPart`: what a pill or message token shows as. Process IDs that
@@ -1693,10 +1714,7 @@ impl AppState {
 
     fn process_chip(&self, id: &str) -> Option<MentionChip> {
         let qualified = (!id.contains(':'))
-            .then(|| match self.mention_target() {
-                MentionTarget::Hero => self.launch_target_host(),
-                MentionTarget::Composer => self.active_session().and_then(|s| s.host.clone()),
-            })
+            .then(|| self.mention_context_host())
             .flatten()
             .map(|host| format!("{host}:{id}"));
         let id = qualified.as_deref().unwrap_or(id);
@@ -1712,6 +1730,20 @@ impl AppState {
                 },
                 harness: Some(session.harness.clone()),
                 agent: true,
+                link: Some(MentionLink::Session(session.id.clone())),
+            });
+        }
+        if let Some(run) = self.held_workspace_run(|s| s.process_id.as_deref() == Some(id)) {
+            return Some(MentionChip {
+                name: mention_label(&run),
+                tone: if session_ended(&run.status) {
+                    ChipTone::Ended
+                } else {
+                    ChipTone::Live
+                },
+                harness: Some(run.harness),
+                agent: true,
+                link: Some(MentionLink::Session(run.id)),
             });
         }
         if let Some(bot) = self.bots.bots.iter().find(|b| b.process_id.as_deref() == Some(id)) {
@@ -1720,19 +1752,66 @@ impl AppState {
                 tone: ChipTone::Live,
                 harness: Some(bot.harness.clone()),
                 agent: true,
+                link: Some(MentionLink::Bot(bot.id.clone())),
             });
         }
         let process = self.processes.iter().find(|p| p.id == id)?;
+        let running = process.status == "running";
+        let openable = running && !process.pty_process_id.is_empty();
         Some(MentionChip {
             name: process.name.clone(),
-            tone: if process.status == "running" {
+            tone: if running {
                 ChipTone::Live
             } else {
                 ChipTone::Ended
             },
             harness: None,
             agent: false,
+            link: openable.then(|| MentionLink::Process {
+                project_id: process.project_id.clone(),
+                pty_id: process.pty_process_id.clone(),
+            }),
         })
+    }
+
+    /// Navigate to the conversation, bot, or running terminal named by a mention chip
+    /// (`ProcessMention.vue` `open`).
+    pub fn open_mention(&mut self, target: &MentionLink) {
+        match target {
+            MentionLink::Session(session_id) => {
+                if !self.can_open_session(session_id) {
+                    return;
+                }
+                self.close_task();
+                self.leave_phone_bots();
+                self.shell.mobile_section = super::shell::MobileSection::Threads;
+                self.select_session(session_id);
+            }
+            MentionLink::Bot(bot_id) => {
+                if !self.bots.bots.iter().any(|b| b.id == *bot_id) {
+                    return;
+                }
+                self.close_task();
+                self.bots.work_log_open = false;
+                self.open_bot(bot_id);
+            }
+            MentionLink::Process { project_id, pty_id } => {
+                if !self.processes.iter().any(|p| {
+                    p.project_id == *project_id
+                        && p.pty_process_id == *pty_id
+                        && p.status == "running"
+                }) {
+                    return;
+                }
+                self.close_task();
+                self.leave_phone_bots();
+                if self.selected_project_id.as_deref() != Some(project_id.as_str()) {
+                    self.select_project(project_id);
+                }
+                self.shell.mobile_section = super::shell::MobileSection::Terminals;
+                self.select_pty(pty_id);
+            }
+        }
     }
 
     /// Message text as a transcript shows it (`MentionPart`): each known process ID and every

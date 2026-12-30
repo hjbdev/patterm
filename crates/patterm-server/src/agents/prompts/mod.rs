@@ -103,6 +103,11 @@ pub struct Resolved {
     /// relayed from a paired host, whose IDs may name its own threads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_owner: bool,
+    /// Prompt originated from an untrusted external MCP event; persisted while
+    /// held so replay still marks the bot session as acting on untrusted
+    /// external context before native handoff.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_event: bool,
 }
 
 impl Resolved {
@@ -577,9 +582,9 @@ impl Agents {
             .native_send(app, process_id, message_id, resolved)
             .await
         {
-            Ok(()) => {
+            Ok(was_active) => {
                 let sent = accepted(message_id);
-                self.admitted(app, process_id, resolved).await;
+                self.admitted(app, process_id, resolved, was_active).await;
                 if let Some(hash) = hash
                     && let Err(error) = record(
                         &app.db,
@@ -658,7 +663,7 @@ impl Agents {
         process_id: &str,
         message_id: &str,
         resolved: &Resolved,
-    ) -> Result<(), Failed> {
+    ) -> Result<bool, Failed> {
         // Before the harness can stream a status for this turn.
         {
             let mut preserved = lock(&self.preserved_attention);
@@ -674,8 +679,18 @@ impl Agents {
             lock(&self.preserved_attention).remove(process_id);
             return Err(Failed::Rejected(error));
         }
+        let was_active: bool = sqlx::query_scalar(
+            "select activity not in ('idle', 'error') from processes where id = ?",
+        )
+        .bind(process_id)
+        .fetch_optional(app.db.read())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
         let mut granted = Granted::default();
         let mut finished = None;
+        let mut marked_external: Option<(String, bool)> = None;
         let result = match self.session_of(process_id) {
             Some(session_id) => {
                 // The source scope is checked again after waking,
@@ -692,6 +707,19 @@ impl Agents {
                     && let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await
                 {
                     app.bots.mark_user_turn(app, &bot_id, process_id);
+                }
+                if resolved.external_event
+                    && let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await
+                {
+                    let was_external = app
+                        .bots
+                        .has_external_context(&app.db, Some(&bot_id), process_id)
+                        .await;
+                    app.bots
+                        .mark_external_context(&app.db, &bot_id, process_id)
+                        .await;
+                    app.auto_permissions.broker.on_turn_boundary(&session_id);
+                    marked_external = Some((bot_id, was_external));
                 }
                 if resolved.from_owner {
                     granted = open_mentions(&app.db, process_id, &resolved.text).await;
@@ -722,6 +750,17 @@ impl Agents {
             Err(HostError::Refused(message)) => Err(Failed::Rejected(conflict(message))),
             Err(error) => Err(Failed::Uncertain(error.to_string())),
         };
+        if let Some((bot_id, was_external)) = marked_external
+            && !was_external
+            && matches!(
+                &sent,
+                Err(Failed::Busy(_) | Failed::Rejected(_) | Failed::Dropped)
+            )
+        {
+            app.bots
+                .clear_external_context(&app.db, Some(&bot_id), process_id)
+                .await;
+        }
         close_unsent_mentions(&app.db, &granted, &sent).await;
         if let Err(Failed::Busy(_) | Failed::Rejected(_)) = &sent
             && let Some(finished) = finished
@@ -732,7 +771,7 @@ impl Agents {
         if let Err(Failed::Rejected(_)) = &sent {
             lock(&self.preserved_attention).remove(process_id);
         }
-        sent
+        sent.map(|()| was_active)
     }
 
     /// Text typed to an agent by Patterm on someone's behalf: a message,
@@ -855,8 +894,8 @@ impl Agents {
             .native_send(app, process_id, &message_id, &resolved)
             .await
         {
-            Ok(()) => {
-                self.admitted(app, process_id, &resolved).await;
+            Ok(was_active) => {
+                self.admitted(app, process_id, &resolved, was_active).await;
                 Ok(())
             }
             // The parent may have it: keep the offer's deadline rather than
@@ -958,7 +997,7 @@ impl Agents {
 
     /// The agent took a prompt: it's working unless a prompt still waits on
     /// the user, and its title may follow.
-    async fn admitted(&self, app: &App, process_id: &str, resolved: &Resolved) {
+    async fn admitted(&self, app: &App, process_id: &str, resolved: &Resolved, was_active: bool) {
         self.admitted_inner(
             app,
             process_id,
@@ -966,6 +1005,9 @@ impl Agents {
             resolved.preserve_attention,
             resolved.bot_turn_origin,
             resolved.is_bot_nudge,
+            resolved.from_owner,
+            resolved.external_event,
+            was_active,
         )
         .await;
     }
@@ -982,10 +1024,14 @@ impl Agents {
             false,
             Some(crate::bots::presence::TurnOrigin::Background),
             false,
+            false,
+            false,
+            false,
         )
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn admitted_inner(
         &self,
         app: &App,
@@ -994,12 +1040,24 @@ impl Agents {
         preserve_attention: bool,
         bot_turn_origin: Option<crate::bots::presence::TurnOrigin>,
         is_bot_nudge: bool,
+        from_owner: bool,
+        external_event: bool,
+        was_active: bool,
     ) {
         if !is_bot_nudge {
             match bot_turn_origin {
                 Some(crate::bots::presence::TurnOrigin::User) => {
                     if let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await {
                         app.bots.mark_user_turn(app, &bot_id, process_id);
+                        if !external_event {
+                            if was_active {
+                                app.bots.defer_clear_external_context(process_id);
+                            } else {
+                                app.bots
+                                    .clear_external_context(&app.db, Some(&bot_id), process_id)
+                                    .await;
+                            }
+                        }
                     } else {
                         app.bots.clear_turn_nudge(process_id);
                     }
@@ -1013,6 +1071,18 @@ impl Agents {
                 }
                 None => {
                     app.bots.clear_turn_nudge(process_id);
+                    if from_owner
+                        && !external_event
+                        && let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await
+                    {
+                        if was_active {
+                            app.bots.defer_clear_external_context(process_id);
+                        } else {
+                            app.bots
+                                .clear_external_context(&app.db, Some(&bot_id), process_id)
+                                .await;
+                        }
+                    }
                 }
             }
         }
