@@ -2419,20 +2419,17 @@ async fn composer_followups_survive_the_sender_and_keep_their_order() {
     assert_eq!(queue.len(), 2);
     assert_eq!(queue[0].reason.as_deref(), Some("sending"));
     assert_eq!(queue[1].text, "Second");
+    let drained = || {
+        wait_for_launch_rows(|| async {
+            !app.agents
+                .prompt_pending(&app.db, "process_1")
+                .await
+                .unwrap()
+        })
+    };
     // All send requests have finished. The server alone now drains the queue.
     release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while app
-            .agents
-            .prompt_pending(&app.db, "process_1")
-            .await
-            .unwrap()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    drained().await;
     assert_eq!(prompts(&host), ["First", "First", "Second"]);
     assert_eq!(
         send("b", "Second").await.unwrap().delivery,
@@ -2443,18 +2440,7 @@ async fn composer_followups_survive_the_sender_and_keep_their_order() {
     reply_with(&host, &[PromptReply::Uncertain, PromptReply::Accepted]);
     send("c", "Unclear").await.unwrap();
     send("d", "Last").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while app
-            .agents
-            .prompt_pending(&app.db, "process_1")
-            .await
-            .unwrap()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    drained().await;
     assert_eq!(
         send("c", "Unclear").await.unwrap().delivery,
         DeliveryOutcome::Uncertain
@@ -2463,6 +2449,44 @@ async fn composer_followups_survive_the_sender_and_keep_their_order() {
         prompts(&host),
         ["First", "First", "Second", "Unclear", "Last"]
     );
+
+    let mut late = snapshot();
+    let mut echo = Message::new("c", Role::User, MessageKind::Text, "Unclear");
+    echo.client_message_id = Some("c".into());
+    late.messages.push(echo);
+    app.agents
+        .append_held_queue(&app, "process_1", &mut late)
+        .await
+        .unwrap();
+    assert!(late.queue.is_empty());
+    assert_eq!(
+        send("c", "Unclear").await.unwrap().delivery,
+        DeliveryOutcome::Accepted
+    );
+
+    sqlx::query("update processes set activity = 'error' where id = 'process_1'")
+        .execute(app.db.write())
+        .await
+        .unwrap();
+    reply_with(&host, &[PromptReply::Refused, PromptReply::Accepted]);
+    send("e", "Refused").await.unwrap();
+    send("f", "Waiting").await.unwrap();
+    wait_for_launch_rows(|| async { !lock(&app.agents.ledger.flushing).contains_key("process_1") })
+        .await;
+    assert_eq!(
+        app.agents
+            .held_queue(&app.db, "process_1")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    app.agents
+        .update_queued(&app, "process_1", "e", false)
+        .await
+        .unwrap();
+    drained().await;
+    assert_eq!(&prompts(&host)[5..], ["Refused", "Waiting"]);
 }
 
 #[tokio::test]

@@ -2671,19 +2671,23 @@ impl AppState {
     }
 
     fn check_unconfirmed(&self, proc_id: &str) {
-        let Some(net) = &self.net else { return };
         for (mid, error) in &self.conversation.optimistic {
             if error.as_deref().is_some_and(send_unconfirmed) {
-                net.send(NetCommand::HttpGet {
-                    id: format!("delivery:{mid}"),
-                    path: format!(
-                        "/api/agents/{}/delivery?message_id={}",
-                        url_encode_component(proc_id),
-                        url_encode_component(mid)
-                    ),
-                });
+                self.request_delivery(proc_id, mid);
             }
         }
+    }
+
+    fn request_delivery(&self, proc_id: &str, mid: &str) {
+        let Some(net) = &self.net else { return };
+        net.send(NetCommand::HttpGet {
+            id: format!("delivery:{mid}"),
+            path: format!(
+                "/api/agents/{}/delivery?message_id={}",
+                url_encode_component(proc_id),
+                url_encode_component(mid)
+            ),
+        });
     }
 
     /// The agent has a prompt. Its row stays in the open thread until the server lists it.
@@ -2743,6 +2747,9 @@ impl AppState {
 
     /// A held prompt whose delivery is unconfirmed: reread the snapshot to see where it is.
     pub fn check_queue_delivery(&mut self, message_id: &str) {
+        if let Some(proc_id) = self.active_agent_process_id() {
+            self.request_delivery(proc_id, message_id);
+        }
         self.conversation.responding.insert(format!("queue:{message_id}"));
         self.refresh_conversation();
         if self.conn != ConnState::Live {
@@ -3275,6 +3282,10 @@ impl AppState {
                 Change::Replace { message } => {
                     // The native echo of an optimistically sent prompt replaces it.
                     if let Some(client_id) = message.client_message_id.clone() {
+                        needs_snapshot |= self
+                            .conversation
+                            .queued(&client_id)
+                            .is_some_and(|entry| entry.delivery == QueueDelivery::Unconfirmed);
                         self.messages.retain(|r| r.id != client_id);
                         self.confirm_delivery(&client_id);
                         self.conversation.accepted.remove(&client_id);

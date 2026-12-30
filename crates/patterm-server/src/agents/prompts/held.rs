@@ -1,5 +1,5 @@
 use patterm_protocol::agents::{AgentSent, DeliveryState};
-use patterm_protocol::conversation::{QueueDelivery, QueuedMessage};
+use patterm_protocol::conversation::{QueueDelivery, QueuedMessage, Role, Snapshot};
 use patterm_protocol::harness_host::Command;
 
 use super::store::{Held, Settled, claim_held, held, held_select, next_held, settle_held};
@@ -165,6 +165,10 @@ impl Agents {
             .await?
             .rows_affected();
             if withdrawn > 0 {
+                // A refusal pauses the worker until the user resolves it.
+                if row.state == "held" && row.error.is_some() {
+                    self.flush_held(app, process_id, false);
+                }
                 self.queue_changed(app, process_id).await;
                 return Ok(());
             }
@@ -219,6 +223,30 @@ impl Agents {
             }
             _ => DeliveryState::Unknown,
         }
+    }
+
+    /// A native user echo can arrive after the host timed out. Only settle
+    /// completed attempts, leaving the worker in charge of in-flight rows.
+    pub(in crate::agents) async fn append_held_queue(
+        &self,
+        app: &App,
+        process_id: &str,
+        snapshot: &mut Snapshot,
+    ) -> AppResult<()> {
+        for entry in self.held_queue(&app.db, process_id).await? {
+            if entry.delivery == QueueDelivery::Unconfirmed
+                && entry.error.is_some()
+                && snapshot.messages.iter().any(|message| {
+                    message.role == Role::User
+                        && message.client_message_id.as_deref() == Some(&entry.id)
+                })
+            {
+                self.settle_unconfirmed(app, process_id, &entry.id).await?;
+            } else {
+                snapshot.queue.push(entry);
+            }
+        }
+        Ok(())
     }
 
     async fn settle_unconfirmed(

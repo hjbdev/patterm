@@ -452,8 +452,7 @@ impl Agents {
                 .await;
         }
         let prepared = start.elapsed();
-        let held = self.held_queue(&app.db, process_id).await?;
-        snapshot.queue.extend(held);
+        self.append_held_queue(app, process_id, &mut snapshot).await?;
         let harness = self.harness_of(process_id).unwrap_or_default();
         let capabilities = patterm_protocol::harnesses::HarnessId::parse(&harness)
             .map(patterm_protocol::harnesses::AgentCapabilities::of);
