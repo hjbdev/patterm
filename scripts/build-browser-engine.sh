@@ -57,16 +57,58 @@ BUNDLE="$ENGINE_DIR/target/bundle"
 rm -rf "$BUNDLE"
 
 if [[ "$UNAME" == "Darwin" ]]; then
-  # Preserve the `.framework` layout expected by `cef::library_loader::LibraryLoader::new(&exe, false)`
-  # (`../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework`).
+  # Preserve the macOS `.app` bundle layout expected by CEF 158:
+  # - Main binary: `Contents/MacOS/patterm-browser-engine` (`../Frameworks/...`)
+  # - Framework: `Contents/Frameworks/Chromium Embedded Framework.framework`
+  # - Helper app: `Contents/Frameworks/patterm-browser-engine Helper.app/Contents/MacOS/patterm-browser-engine Helper`
+  #   (`../../../...`, matching `LibraryLoader::new(&exe, true)` and CEF's default helper lookup).
   FRAMEWORK_SRC="$CEF_DIR/Chromium Embedded Framework.framework"
   if [[ ! -d "$FRAMEWORK_SRC" ]]; then
     echo "error: Chromium Embedded Framework.framework not found in $CEF_DIR" >&2
     exit 1
   fi
-  mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Frameworks"
+  HELPER_NAME="patterm-browser-engine Helper"
+  HELPER_BUNDLE="$BUNDLE/Contents/Frameworks/${HELPER_NAME}.app"
+  mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Frameworks" "$HELPER_BUNDLE/Contents/MacOS"
   cp -a "$FRAMEWORK_SRC" "$BUNDLE/Contents/Frameworks/"
   cp -f "$BIN" "$BUNDLE/Contents/MacOS/$BIN_NAME"
+  cp -f "$BIN" "$HELPER_BUNDLE/Contents/MacOS/$HELPER_NAME"
+  cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>patterm-browser-engine</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.patterm.browser-engine</string>
+  <key>CFBundleName</key>
+  <string>patterm-browser-engine</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSBackgroundOnly</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+  cat > "$HELPER_BUNDLE/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>patterm-browser-engine Helper</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.patterm.browser-engine.helper</string>
+  <key>CFBundleName</key>
+  <string>patterm-browser-engine Helper</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>
+PLIST
   echo "Built macOS patterm-browser-engine bundle ($PROFILE) at $BUNDLE/Contents/MacOS/$BIN_NAME"
 else
   mkdir -p "$BUNDLE"

@@ -705,7 +705,15 @@ fn main() {
             eprintln!("patterm-browser-engine: could not resolve current_exe: {err}");
             std::process::exit(1);
         });
-        let loader = cef::library_loader::LibraryLoader::new(&exe, false);
+        // Main executable lives in `Contents/MacOS/` (`../Frameworks/...`),
+        // whereas helper subprocesses live in
+        // `Contents/Frameworks/patterm-browser-engine Helper.app/Contents/MacOS/`
+        // (`../../../...`).
+        let is_helper = exe.parent().is_some_and(|dir| {
+            !dir.join("../Frameworks/Chromium Embedded Framework.framework")
+                .exists()
+        });
+        let loader = cef::library_loader::LibraryLoader::new(&exe, is_helper);
         if !loader.load() {
             eprintln!("patterm-browser-engine: failed to load Chromium Embedded Framework");
             std::process::exit(1);
@@ -739,19 +747,36 @@ fn main() {
 
     let no_sandbox = i32::from(std::env::var("PATTERM_CEF_NO_SANDBOX").as_deref() == Ok("1"));
     #[cfg(target_os = "macos")]
-    let (framework_dir_path, main_bundle_path, resources_dir_path, locales_dir_path) = {
+    let (
+        browser_subprocess_path,
+        framework_dir_path,
+        main_bundle_path,
+        resources_dir_path,
+        locales_dir_path,
+    ) = {
         let contents_dir = exe_dir.as_ref().and_then(|d| d.parent());
+        let helper = contents_dir
+            .map(|c| {
+                c.join("Frameworks/patterm-browser-engine Helper.app/Contents/MacOS/patterm-browser-engine Helper")
+            })
+            .filter(|p| p.is_file())
+            .and_then(|p| p.canonicalize().ok().or(Some(p)))
+            .map(|p| CefString::from(p.to_string_lossy().as_ref()))
+            .unwrap_or_default();
         let framework = contents_dir
             .map(|c| c.join("Frameworks/Chromium Embedded Framework.framework"))
             .filter(|p| p.is_dir())
+            .and_then(|p| p.canonicalize().ok().or(Some(p)))
             .map(|p| CefString::from(p.to_string_lossy().as_ref()))
             .unwrap_or_default();
         let bundle_root = contents_dir
             .and_then(|c| c.parent())
             .filter(|p| p.is_dir())
+            .and_then(|p| p.canonicalize().ok().or(Some(p)))
             .map(|p| CefString::from(p.to_string_lossy().as_ref()))
             .unwrap_or_default();
         (
+            helper,
             framework,
             bundle_root,
             CefString::default(),
@@ -759,7 +784,14 @@ fn main() {
         )
     };
     #[cfg(not(target_os = "macos"))]
-    let (framework_dir_path, main_bundle_path, resources_dir_path, locales_dir_path) = (
+    let (
+        browser_subprocess_path,
+        framework_dir_path,
+        main_bundle_path,
+        resources_dir_path,
+        locales_dir_path,
+    ) = (
+        CefString::default(),
         CefString::default(),
         CefString::default(),
         exe_dir
@@ -777,6 +809,7 @@ fn main() {
         windowless_rendering_enabled: 1,
         multi_threaded_message_loop: 0,
         external_message_pump: 0,
+        browser_subprocess_path,
         root_cache_path: CefString::from(root_cache_dir.to_string_lossy().as_ref()),
         framework_dir_path,
         main_bundle_path,

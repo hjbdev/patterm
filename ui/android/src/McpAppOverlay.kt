@@ -367,7 +367,6 @@ internal class McpAppOverlay(
         hostPort.setWebMessageCallback(
             object : WebMessagePort.WebMessageCallback() {
                 override fun onMessage(port: WebMessagePort, message: WebMessage) {
-                    if (slot.destroyed) return
                     val raw = message.data ?: return
                     handleBridgeMessage(slotKey, slot, raw)
                 }
@@ -398,7 +397,16 @@ internal class McpAppOverlay(
 
     private fun handleBridgeMessage(slotKey: String, slot: MountedSlot, raw: String) {
         val payload = runCatching { JSONObject(raw) }.getOrNull() ?: return
-        when (payload.optString("kind")) {
+        val kind = payload.optString("kind")
+        if (kind == "teardown_complete") {
+            slot.finalizeDestroy?.let {
+                mainHandler.removeCallbacks(it)
+                it.run()
+            }
+            return
+        }
+        if (slot.destroyed) return
+        when (kind) {
             "size_changed" -> {
                 val height = payload.optDouble("height", Double.NaN)
                 if (height.isFinite()) {
@@ -417,12 +425,6 @@ internal class McpAppOverlay(
             }
             "open_link" -> {
                 openSafeExternal(payload.optString("url", ""))
-            }
-            "teardown_complete" -> {
-                slot.finalizeDestroy?.let {
-                    mainHandler.removeCallbacks(it)
-                    it.run()
-                }
             }
         }
     }
