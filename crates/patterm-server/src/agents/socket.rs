@@ -503,7 +503,7 @@ impl Agents {
         )
         .await?;
         let sent = self
-            .send(
+            .submit(
                 app,
                 &request.process_id,
                 Resolved {
@@ -514,6 +514,7 @@ impl Agents {
                     from_owner: opens_mentions,
                     ..Resolved::default()
                 },
+                request.enqueue,
             )
             .await?;
         // The user moved the agent on, even when the message waits.

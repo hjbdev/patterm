@@ -361,7 +361,7 @@ impl Agents {
             // A prompt, command or wake under way keeps it awake: it holds
             // one of these, and is touched when it's done.
             let chain = self.send_chain(&row.process_id);
-            let Ok(_sending) = chain.try_lock() else {
+            let Ok(_sending) = chain.try_write() else {
                 continue;
             };
             let transition = self.transition(&row.process_id);

@@ -83,7 +83,9 @@ impl Agents {
             return Ok(());
         }
         let chain = self.ledger.chain(process_id);
-        let _sending = chain.lock().await;
+        // Only flush_held starts a worker per process. While it waits for the
+        // host, the composer can append to the ledger but cannot dispatch.
+        let _sending = chain.read().await;
         while let Some(row) = next_held(&app.db, process_id).await? {
             let activity: Option<String> =
                 sqlx::query_scalar("select activity from processes where id = ?")
@@ -119,7 +121,12 @@ impl Agents {
             };
             settle_held(&app.db, process_id, &row.message_id, outcome).await?;
             match result {
-                Ok(()) => self.admitted(app, process_id, &resolved).await,
+                Ok(()) => {
+                    self.admitted(app, process_id, &resolved).await;
+                    if row.turn_kind == "send" {
+                        self.queue_changed(app, process_id).await;
+                    }
+                }
                 Err(Failed::Uncertain(_) | Failed::Dropped) => {
                     self.queue_changed(app, process_id).await;
                 }
@@ -259,7 +266,7 @@ impl Agents {
         }
         let mut settled = Vec::new();
         for earlier in holding {
-            settled.push(self.send_chain(&earlier).lock_owned().await);
+            settled.push(self.send_chain(&earlier).write_owned().await);
         }
         let mut tx = app.db.begin().await?;
         let target: Option<i64> = sqlx::query_scalar(
@@ -337,7 +344,7 @@ impl Agents {
     ) -> AppResult<Vec<QueuedMessage>> {
         let rows: Vec<Held> = sqlx::query_as(concat!(
             held_select!(),
-            " where process_id = ? and (state = 'held' or error is not null) order by seq"
+            " where process_id = ? and (state = 'held' or error is not null or turn_kind = 'send') order by seq"
         ))
         .bind(process_id)
         .fetch_all(db.read())
@@ -354,7 +361,11 @@ impl Agents {
                     } else {
                         QueueDelivery::Held
                     },
-                    reason: Some(row.turn_kind),
+                    reason: Some(if row.state == "unconfirmed" && row.error.is_none() {
+                        "sending".to_owned()
+                    } else {
+                        row.turn_kind
+                    }),
                     error: row.error,
                     created_at: Some(row.created_at),
                     files: payload.files(),

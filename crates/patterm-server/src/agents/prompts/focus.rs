@@ -23,7 +23,7 @@ impl Agents {
         // The wake-to-fence interval stays out of hibernation.
         let _awake = self.keep_awake(process_id);
         let chain = self.ledger.chain(process_id);
-        let _sending = chain.lock().await;
+        let _sending = chain.write().await;
         if next_held(&app.db, process_id).await?.is_some() {
             return Ok(FocusOutcome::Backlog);
         }

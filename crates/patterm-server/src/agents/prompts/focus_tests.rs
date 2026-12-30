@@ -1644,7 +1644,7 @@ async fn a_held_prompt_is_either_withdrawn_or_sent() {
 
         // Once it's being sent, withdrawing is up to the agent.
         // Held as a real send does, so waking the agent doesn't send it.
-        let _sending = app.agents.send_chain(process).lock_owned().await;
+        let _sending = app.agents.send_chain(process).write_owned().await;
         assert!(store::claim_held(&app.db, process, "sending", "hash").await?);
         assert!(app.agents.held_queue(&app.db, process).await?.is_empty());
         app.agents
@@ -2375,6 +2375,94 @@ const OUTSIDE: &str = "process is outside the current caller scope";
 
 fn refused(result: Result<Value, String>) {
     assert_eq!(result.expect_err("refused"), OUTSIDE);
+}
+
+#[tokio::test]
+async fn composer_followups_survive_the_sender_and_keep_their_order() {
+    let (app, _data, host, _) = mention_app().await;
+    let (seen, arrived) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *host.prompt_seen.lock().unwrap() = Some(seen);
+    *host.prompt_release.lock().unwrap() = Some(wait);
+    reply_with(
+        &host,
+        &[
+            PromptReply::Busy,
+            PromptReply::Accepted,
+            PromptReply::Accepted,
+        ],
+    );
+    let send = |id: &str, text: &str| {
+        let request = json!({"process_id":"process_1","message_id":id,"text":text,"enqueue":true});
+        app.agents
+            .send_input(&app, serde_json::from_value(request).unwrap(), true)
+    };
+    assert_eq!(
+        send("a", "First").await.unwrap().delivery,
+        DeliveryOutcome::Held
+    );
+    tokio::time::timeout(Duration::from_secs(3), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(3), send("b", "Second"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.delivery, DeliveryOutcome::Held);
+    assert_eq!(
+        send("b", "Second").await.unwrap().delivery,
+        DeliveryOutcome::Held
+    );
+    assert!(send("b", "Changed").await.is_err());
+    let queue = app.agents.held_queue(&app.db, "process_1").await.unwrap();
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].reason.as_deref(), Some("sending"));
+    assert_eq!(queue[1].text, "Second");
+    // All send requests have finished. The server alone now drains the queue.
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app
+            .agents
+            .prompt_pending(&app.db, "process_1")
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(prompts(&host), ["First", "First", "Second"]);
+    assert_eq!(
+        send("b", "Second").await.unwrap().delivery,
+        DeliveryOutcome::Accepted
+    );
+    assert_eq!(count_op(&host, "prompt"), 3);
+
+    reply_with(&host, &[PromptReply::Uncertain, PromptReply::Accepted]);
+    send("c", "Unclear").await.unwrap();
+    send("d", "Last").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app
+            .agents
+            .prompt_pending(&app.db, "process_1")
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        send("c", "Unclear").await.unwrap().delivery,
+        DeliveryOutcome::Uncertain
+    );
+    assert_eq!(
+        prompts(&host),
+        ["First", "First", "Second", "Unclear", "Last"]
+    );
 }
 
 #[tokio::test]

@@ -399,9 +399,9 @@ fn composer_card(
     } else {
         let title = if goal_mode {
             "Set goal".to_owned()
-        } else if sending {
+        } else if sending && !can_send {
             "Sending".to_owned()
-        } else if s.prompt_pending() {
+        } else if s.prompt_pending() && !can_send {
             "Resolve the pending delivery before sending again".to_owned()
         } else if let Some(blocked) = s.attachments_block_send() {
             blocked
@@ -416,7 +416,7 @@ fn composer_card(
             .focusable(can_send)
             .label(if goal_mode {
                 "Set goal"
-            } else if sending {
+            } else if sending && !can_send {
                 "Sending"
             } else if busy {
                 "Queue prompt"

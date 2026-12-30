@@ -1083,6 +1083,9 @@ fn queued_client_id(id: &str) -> &str {
 
 /// Vue `queueLabel`: what a held or unconfirmed prompt is waiting on.
 pub fn queue_label(item: &QueuedMessage) -> &'static str {
+    if item.reason.as_deref() == Some("sending") {
+        return "Sending…";
+    }
     if item.delivery == QueueDelivery::Unconfirmed {
         return "Not confirmed";
     }
@@ -1876,7 +1879,7 @@ impl AppState {
         self.turn_running()
             && !self.composing_goal()
             && self.conversation_controlling()
-            && (self.prompt_pending() || !self.has_draft())
+            && !self.can_send_message()
     }
 
     /// Vue `canSend`, for the Send button and Enter alike. A goal needs only text.
@@ -1887,10 +1890,12 @@ impl AppState {
         if self.composing_goal() {
             return has_words(&self.composer);
         }
-        // `pending`: a send in flight or of unknown delivery, a restart or `/new` holds the next
-        // send, so a repeated Enter cannot run anything twice. The uncertain card offers the
-        // explicit way on.
-        !self.prompt_pending()
+        let ui = &self.conversation;
+        !ui.restarting
+            && !ui.starting_new
+            && ui.command.is_none()
+            && !ui.uncertain.as_ref().is_some_and(|send| send.command.is_some())
+            && (!self.prompt_pending() || self.slash_command(&outgoing_text(&self.composer)).is_none())
             && self.has_draft()
             // Uploads must finish, and failed or remote files come off first.
             && self.attachments_block_send().is_none()
@@ -2023,6 +2028,7 @@ impl AppState {
             format!("agent_send:{message_id}"),
             "patterm:agent:send",
             serde_json::json!({
+                "enqueue": true,
                 "message_id": message_id,
                 "text": text,
                 "references": [],
@@ -6038,6 +6044,29 @@ mod upload_tests {
         app.messages.clear();
         app.composer = TextEdit::new("");
         app
+    }
+
+    #[test]
+    fn composer_followups_have_independent_receipts() {
+        let mut app = live_thread();
+        show_window(&mut app, 1, vec![], &[]);
+        app.conversation.observing = false;
+        app.composer = TextEdit::new("First");
+        app.send_chat_message();
+        let first = app.messages.last().unwrap().id.clone();
+        assert!(!app.can_send_message());
+        app.composer = TextEdit::new("Second");
+        assert!(app.can_send_message());
+        app.send_chat_message();
+        let second = app.messages.last().unwrap().id.clone();
+        assert_ne!(first, second);
+        app.on_agent_send_reply(&second, Some(&serde_json::json!({"delivery":"held"})));
+        assert!(app.conversation.is_send_pending(&first));
+        app.on_agent_send_reply(&first, None);
+        app.composer = TextEdit::new("Third");
+        assert!(app.can_send_message());
+        app.composer = TextEdit::new("/new");
+        assert!(!app.can_send_message());
     }
 
     #[test]

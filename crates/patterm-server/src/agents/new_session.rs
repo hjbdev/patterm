@@ -123,7 +123,7 @@ pub async fn new_session(
         // It may have been given work while the new one started. Prompts wait
         // for this, so none starts between the check and the close.
         let chain = app.agents.send_chain(process_id);
-        let _admission = chain.lock().await;
+        let _admission = chain.write().await;
         if replaceable(&app.db, process_id).await?
             && !app.agents.prompt_pending(&app.db, process_id).await?
         {
