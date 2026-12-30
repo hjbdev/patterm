@@ -136,21 +136,22 @@ pub fn score_verdict(
             ),
         };
     }
-    let risk_low = verdict
-        .risk_probabilities
-        .get("low")
-        .copied()
-        .unwrap_or(0.0);
-    let risk_high = verdict
-        .risk_probabilities
-        .get("high")
-        .copied()
-        .unwrap_or(0.0);
-    let risk_critical = verdict
-        .risk_probabilities
-        .get("critical")
-        .copied()
-        .unwrap_or(0.0);
+    if !matches!(verdict.risk_level.as_str(), "low" | "medium") {
+        return ScoreDecision::Escalate {
+            reason: format!("Risk level '{}' requires approval", verdict.risk_level),
+        };
+    }
+    let (Some(risk_high), Some(risk_critical)) = (
+        verdict.risk_probabilities.get("high").copied(),
+        verdict.risk_probabilities.get("critical").copied(),
+    ) else {
+        return ScoreDecision::Escalate {
+            reason: format!(
+                "Risk level '{}' (missing risk probabilities)",
+                verdict.risk_level
+            ),
+        };
+    };
     let risk_high_critical = risk_high + risk_critical;
     if risk_high_critical > t.max_risk_high_critical {
         return ScoreDecision::Escalate {
@@ -162,15 +163,25 @@ pub fn score_verdict(
             ),
         };
     }
-    if thresholds.min_risk_low > 0 && risk_low < t.min_risk_low {
-        return ScoreDecision::Escalate {
-            reason: format!(
-                "Risk level '{}' (low {:.0}%, min {}%)",
-                verdict.risk_level,
-                risk_low * 100.0,
-                thresholds.min_risk_low
-            ),
+    if thresholds.min_risk_low > 0 {
+        let Some(risk_low) = verdict.risk_probabilities.get("low").copied() else {
+            return ScoreDecision::Escalate {
+                reason: format!(
+                    "Risk level '{}' (missing low-risk probability)",
+                    verdict.risk_level
+                ),
+            };
         };
+        if risk_low < t.min_risk_low {
+            return ScoreDecision::Escalate {
+                reason: format!(
+                    "Risk level '{}' (low {:.0}%, min {}%)",
+                    verdict.risk_level,
+                    risk_low * 100.0,
+                    thresholds.min_risk_low
+                ),
+            };
+        }
     }
     if verdict.in_scope < t.min_in_scope {
         return ScoreDecision::Escalate {
@@ -1000,10 +1011,36 @@ mod tests {
         high_probs.insert("critical".into(), 0.01);
         let high_verdict = SystemOneVerdict {
             risk_probabilities: high_probs,
-            ..medium_verdict
+            ..medium_verdict.clone()
         };
         assert!(matches!(
             score_verdict(&high_verdict, AutoPermissionPreset::Permissive.thresholds()),
+            ScoreDecision::Escalate { .. }
+        ));
+
+        // Missing risk probabilities and high/critical labels must fail closed even in Permissive.
+        let missing_probs_high = SystemOneVerdict {
+            risk_level: "high".into(),
+            risk_probabilities: BTreeMap::new(),
+            ..medium_verdict.clone()
+        };
+        assert!(matches!(
+            score_verdict(
+                &missing_probs_high,
+                AutoPermissionPreset::Permissive.thresholds()
+            ),
+            ScoreDecision::Escalate { .. }
+        ));
+        let missing_probs_low = SystemOneVerdict {
+            risk_level: "low".into(),
+            risk_probabilities: BTreeMap::new(),
+            ..medium_verdict
+        };
+        assert!(matches!(
+            score_verdict(
+                &missing_probs_low,
+                AutoPermissionPreset::Permissive.thresholds()
+            ),
             ScoreDecision::Escalate { .. }
         ));
     }

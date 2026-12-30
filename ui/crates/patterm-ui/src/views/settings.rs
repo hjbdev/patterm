@@ -4405,4 +4405,57 @@ module.exports = {
             assert!(find(&rt, "settings-auto-mode-reset-thresholds").is_none());
         }
     }
+
+    #[test]
+    fn auto_mode_reloads_on_reentry_and_blocks_edits_until_loaded() {
+        use crate::net::NetEvent;
+        use crate::state::settings::auto_mode::ThresholdField;
+        use patterm_protocol::auto_permissions::{
+            AutoPermissionPreset, AutoPermissionSettingsView,
+        };
+
+        let mut s = AppState::live();
+        s.net = Some(crate::net::NetClient::connect(
+            String::new(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = crate::state::ConnState::Live;
+        s.open_settings(SettingsSection::AutoMode);
+        assert!(s.settings.auto_mode.loading);
+        assert!(!s.settings.auto_mode.loaded);
+
+        // Before settings arrive, edits must be ignored so defaults are never persisted.
+        s.settings_auto_mode_step_threshold(ThresholdField::MinRiskLow, 5);
+        assert_eq!(s.settings.auto_mode.view.settings.custom_thresholds, None);
+
+        // Deliver saved Conservative settings.
+        let mut view = AutoPermissionSettingsView::default();
+        view.settings.preset = AutoPermissionPreset::Conservative;
+        s.on_net_event(
+            NetEvent::RpcReply {
+                id: "settings:auto_mode:get".into(),
+                ok: true,
+                result: serde_json::to_value(view).ok(),
+                error: None,
+            },
+            &mut Default::default(),
+        );
+        assert!(s.settings.auto_mode.loaded);
+        assert!(!s.settings.auto_mode.loading);
+        assert_eq!(
+            s.settings.auto_mode.view.settings.preset,
+            AutoPermissionPreset::Conservative
+        );
+
+        // Leave Settings and return: Auto mode must reload and block edits until loaded again.
+        s.open_tab(crate::state::Tab::Conversation);
+        assert!(!s.settings.auto_mode.loaded);
+        s.open_settings(SettingsSection::AutoMode);
+        assert!(s.settings.auto_mode.loading);
+        assert!(s.settings.auto_mode.decisions_loading);
+        assert!(!s.settings.auto_mode.loaded);
+
+        s.settings_auto_mode_step_threshold(ThresholdField::MinRiskLow, 5);
+        assert_eq!(s.settings.auto_mode.view.settings.custom_thresholds, None);
+    }
 }

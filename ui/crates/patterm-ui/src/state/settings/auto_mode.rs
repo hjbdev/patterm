@@ -103,6 +103,7 @@ impl ThresholdInputs {
 
 pub struct AutoModeUiState {
     pub loaded: bool,
+    pub loading: bool,
     pub saving: bool,
     pub view: AutoPermissionSettingsView,
     pub custom_endpoint: TextEdit,
@@ -136,6 +137,7 @@ impl AutoModeUiState {
         };
         Self {
             loaded: false,
+            loading: false,
             saving: false,
             custom_endpoint: TextEdit::new(""),
             model: TextEdit::new(DEFAULT_AUTO_MODEL),
@@ -243,11 +245,16 @@ impl AutoModeUiState {
         }
         self.view = view;
         self.loaded = true;
+        self.loading = false;
         self.error = None;
     }
 }
 
 impl AppState {
+    fn settings_auto_mode_can_edit(&self) -> bool {
+        self.conn != ConnState::Live || self.settings.auto_mode.loaded
+    }
+
     fn settings_auto_mode_send(&self, cmd: NetCommand) {
         if self.conn != ConnState::Live || self.settings.host.selected().is_some() {
             return;
@@ -257,10 +264,21 @@ impl AppState {
         }
     }
 
+    pub(crate) fn settings_ensure_auto_mode(&mut self) {
+        if self.conn != ConnState::Live || self.settings.host.selected().is_some() {
+            return;
+        }
+        if self.settings.auto_mode.loaded || self.settings.auto_mode.loading {
+            return;
+        }
+        self.settings_load_auto_mode();
+    }
+
     pub(crate) fn settings_load_auto_mode(&mut self) {
         if self.conn != ConnState::Live || self.settings.host.selected().is_some() {
             return;
         }
+        self.settings.auto_mode.loading = true;
         self.settings_auto_mode_send(NetCommand::HttpGet {
             id: "settings:auto_mode:get".into(),
             path: "/api/settings/auto-permissions".into(),
@@ -280,6 +298,9 @@ impl AppState {
     }
 
     fn settings_auto_mode_put(&mut self, patch: AutoPermissionSettingsPatch, clearing_key: bool) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         self.settings.auto_mode.error = None;
         if self.conn != ConnState::Live {
             // Offline demo updates local state immediately.
@@ -353,6 +374,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_set_mode(&mut self, mode: AutoPermissionMode) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         self.settings.auto_mode.view.settings.mode = mode;
         self.settings_auto_mode_put(
             AutoPermissionSettingsPatch {
@@ -364,6 +388,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_toggle_force_ask_in_shadow(&mut self) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let next = !self.settings.auto_mode.view.settings.force_ask_in_shadow;
         self.settings.auto_mode.view.settings.force_ask_in_shadow = next;
         self.settings_auto_mode_put(
@@ -376,6 +403,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_toggle_include_routines(&mut self) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let next = !self.settings.auto_mode.view.settings.include_routines;
         self.settings.auto_mode.view.settings.include_routines = next;
         self.settings_auto_mode_put(
@@ -388,6 +418,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_set_provider(&mut self, provider: AutoPermissionProvider) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         self.settings.auto_mode.view.settings.provider = provider;
         self.settings.auto_mode.view.endpoint_url =
             self.settings.auto_mode.view.settings.resolved_endpoint();
@@ -402,6 +435,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_save_endpoint_and_model(&mut self) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let custom_endpoint = self.settings.auto_mode.custom_endpoint.text.trim().to_owned();
         let model = self.settings.auto_mode.model.text.trim().to_owned();
         self.settings.auto_mode.test_result = None;
@@ -416,6 +452,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_save_api_key(&mut self) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let key = self.settings.auto_mode.api_key.text.trim().to_owned();
         if key.is_empty() {
             return;
@@ -431,6 +470,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_clear_api_key(&mut self) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         self.settings.auto_mode.test_result = None;
         self.settings_auto_mode_put(
             AutoPermissionSettingsPatch {
@@ -442,6 +484,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_toggle_reuse_opencode_zen(&mut self) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let next = !self.settings.auto_mode.view.settings.reuse_opencode_zen_key;
         self.settings.auto_mode.view.settings.reuse_opencode_zen_key = next;
         self.settings_auto_mode_put(
@@ -454,6 +499,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_set_preset(&mut self, preset: AutoPermissionPreset) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         self.settings.auto_mode.view.settings.preset = preset;
         self.settings.auto_mode.view.settings.custom_thresholds = None;
         self.settings.auto_mode.thresholds = ThresholdInputs::from_thresholds(preset.thresholds());
@@ -473,6 +521,9 @@ impl AppState {
     }
 
     fn settings_auto_mode_save_thresholds(&mut self, next: AutoPermissionThresholds) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let preset_defaults = self.settings.auto_mode.view.settings.preset.thresholds();
         let custom = (next != preset_defaults).then_some(next);
         self.settings.auto_mode.view.settings.custom_thresholds = custom;
@@ -488,6 +539,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_step_threshold(&mut self, field: ThresholdField, delta: i16) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let mut next = self.settings.auto_mode.view.settings.effective_thresholds();
         let cur = i16::from(field.get(next));
         let updated = (cur + delta).clamp(0, 100) as u8;
@@ -499,6 +553,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_apply_threshold_input(&mut self, field: ThresholdField) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let raw = self.settings.auto_mode.thresholds.field(field).text.trim();
         let cleaned = raw.trim_end_matches('%').trim();
         let mut next = self.settings.auto_mode.view.settings.effective_thresholds();
@@ -519,6 +576,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_reset_thresholds(&mut self) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let preset_defaults = self.settings.auto_mode.view.settings.preset.thresholds();
         self.settings.auto_mode.view.settings.custom_thresholds = None;
         self.settings.auto_mode.thresholds = ThresholdInputs::from_thresholds(preset_defaults);
@@ -533,6 +593,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_toggle_harness(&mut self, harness: &str) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         let mut h = self.settings.auto_mode.view.settings.harnesses;
         match harness {
             "claude" => h.claude = !h.claude,
@@ -552,6 +615,9 @@ impl AppState {
     }
 
     pub fn settings_auto_mode_test(&mut self) {
+        if !self.settings_auto_mode_can_edit() {
+            return;
+        }
         self.settings.auto_mode.error = None;
         self.settings.auto_mode.test_result = None;
         if self.conn != ConnState::Live {
@@ -619,6 +685,9 @@ impl AppState {
         match sub {
             "get" | "save" | "save_key" => {
                 ui.saving = false;
+                if sub == "get" {
+                    ui.loading = false;
+                }
                 if ok
                     && let Some(val) = result
                     && let Ok(view) =

@@ -11,8 +11,8 @@ use rune_kit::{Badge, BadgeVariant, Kit, TextInput};
 use super::{Fit, input, settings_row, settings_row_with, settings_section};
 use crate::components::{self, forms};
 use crate::ds::{self, r, ty};
-use crate::state::AppState;
 use crate::state::settings::auto_mode::ThresholdField;
+use crate::state::{AppState, ConnState};
 
 const INTRO: &str = "When enabled, Patterm centrally owns permission approvals across your integrated harnesses and code-mode MCP tools. Harnesses are forced into ask-Patterm mode, deterministic rules block destructive or secret-bearing actions before any network call, and uncertain requests fail closed to your permission card.";
 
@@ -20,7 +20,7 @@ pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     let c = ds::c();
     let ui = &s.settings.auto_mode;
     let cfg = &ui.view.settings;
-    let busy = ui.saving || ui.test_running;
+    let busy = ui.saving || ui.test_running || (s.conn == ConnState::Live && !ui.loaded);
 
     // 1. Mode & Scope section
     let mode_labels: Vec<&str> = AutoPermissionMode::ALL.iter().map(|m| m.label()).collect();
@@ -263,7 +263,7 @@ pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         } else {
             "Test connection"
         },
-        ui.test_running,
+        busy,
         |st: &mut AppState| st.settings_auto_mode_test(),
         k,
     )
@@ -709,20 +709,27 @@ fn format_probabilities_line(raw: &str) -> Option<String> {
     let ext = pct("external_side_effect")?;
     let destr = pct("destructive_or_irreversible")?;
     let risk_probs = v.get("risk_probabilities").and_then(serde_json::Value::as_object);
-    let risk_pct = |k: &str| {
+    let risk_prob = |k: &str| {
         risk_probs
             .and_then(|m| m.get(k))
             .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0)
+            .filter(|f| f.is_finite())
     };
-    let low = (risk_pct("low") * 100.0).round() as u32;
-    let med = (risk_pct("medium") * 100.0).round() as u32;
-    let hi_crit = ((risk_pct("high") + risk_pct("critical")) * 100.0).round() as u32;
+    let fmt_pct = |opt: Option<f64>| match opt {
+        Some(f) => format!("{}%", (f * 100.0).round() as u32),
+        None => "—".to_owned(),
+    };
+    let low = fmt_pct(risk_prob("low"));
+    let med = fmt_pct(risk_prob("medium"));
+    let hi_crit = match (risk_prob("high"), risk_prob("critical")) {
+        (Some(h), Some(c)) => format!("{}%", ((h + c) * 100.0).round() as u32),
+        _ => "—".to_owned(),
+    };
     let cat = v
         .get("action_category")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown");
     Some(format!(
-        "scope {in_scope}% · auth {user_auth}% · ext {ext}% · destr {destr}% · risk low {low}% / med {med}% / hi+crit {hi_crit}% · {cat}"
+        "scope {in_scope}% · auth {user_auth}% · ext {ext}% · destr {destr}% · risk low {low} / med {med} / hi+crit {hi_crit} · {cat}"
     ))
 }

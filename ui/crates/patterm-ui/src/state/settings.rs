@@ -1629,6 +1629,11 @@ impl AppState {
         {
             self.settings_ensure_sandboxes();
         }
+        if self.settings.section == SettingsSection::AutoMode
+            || (searching && SettingsSection::AutoMode.matches(&query))
+        {
+            self.settings_ensure_auto_mode();
+        }
     }
 
     /// Load host-scoped pages a search result brings on screen, without reloading on every
@@ -1646,6 +1651,9 @@ impl AppState {
         }
         if SettingsSection::Sandboxes.matches(&query) {
             self.settings_ensure_sandboxes();
+        }
+        if SettingsSection::AutoMode.matches(&query) {
+            self.settings_ensure_auto_mode();
         }
     }
 
@@ -1892,7 +1900,7 @@ impl AppState {
         self.settings_read_notifications();
         self.settings_get("auto_summaries", "/api/settings/auto-summaries");
         self.settings_get("idle_compaction", "/api/settings/idle-compaction");
-        self.settings_load_auto_mode();
+        self.settings_ensure_auto_mode();
         self.settings_figures_read();
     }
 
