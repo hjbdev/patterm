@@ -259,15 +259,19 @@ pub(crate) enum FocusOutcome {
     Uncertain(String),
 }
 
-/// Per-agent send chains.
+/// Dispatch and lifecycle transitions take the write lock. The single held
+/// queue worker shares a read lock with composers, whose inserts are serialised
+/// by the inner mutex so concurrent retries cannot both reserve an id.
+type SendChain = tokio::sync::RwLock<tokio::sync::Mutex<()>>;
+
 #[derive(Debug, Default)]
 pub struct Ledger {
-    chains: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    chains: Mutex<HashMap<String, Arc<SendChain>>>,
     flushing: Mutex<HashMap<String, bool>>,
 }
 
 impl Ledger {
-    fn chain(&self, process_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn chain(&self, process_id: &str) -> Arc<SendChain> {
         lock(&self.chains)
             .entry(process_id.to_owned())
             .or_default()
@@ -277,7 +281,7 @@ impl Ledger {
 
 impl Agents {
     /// The agent's send chain: prompts and turn commands go one at a time.
-    pub(super) fn send_chain(&self, process_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn send_chain(&self, process_id: &str) -> Arc<SendChain> {
         self.ledger.chain(process_id)
     }
 
@@ -286,8 +290,8 @@ impl Agents {
     pub(crate) async fn hold_send_chain(
         &self,
         process_id: &str,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
-        self.ledger.chain(process_id).lock_owned().await
+    ) -> tokio::sync::OwnedRwLockWriteGuard<tokio::sync::Mutex<()>> {
+        self.ledger.chain(process_id).write_owned().await
     }
 
     /// Whether a prompt waits to go to the agent: held, or being flushed.
@@ -323,7 +327,7 @@ impl Agents {
             ));
         }
         let chain = self.ledger.chain(process_id);
-        let _sending = chain.lock().await;
+        let _sending = chain.write().await;
         // Provisioning may have finished while waiting for the send lock.
         if self.session_of(process_id).is_some() {
             drop(_sending);
@@ -417,6 +421,16 @@ impl Agents {
         process_id: &str,
         resolved: Resolved,
     ) -> AppResult<AgentSent> {
+        self.submit(app, process_id, resolved, false).await
+    }
+
+    pub(super) async fn submit(
+        &self,
+        app: &App,
+        process_id: &str,
+        resolved: Resolved,
+        enqueue: bool,
+    ) -> AppResult<AgentSent> {
         if resolved.text.trim().is_empty() && resolved.files() == 0 {
             return Err(AppError::refused("Message is empty"));
         }
@@ -430,7 +444,15 @@ impl Agents {
         }
         self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
-        let _sending = chain.lock().await;
+        let (_exclusive, shared);
+        let _admission;
+        if enqueue {
+            shared = chain.read().await;
+            _admission = shared.lock().await;
+            self.live(process_id)?;
+        } else {
+            _exclusive = chain.write().await;
+        }
         let hash = resolved.hash();
         let Some(message_id) = resolved.message_id.clone() else {
             // Patterm's own IDs take the harness's native form: Claude and
@@ -520,6 +542,11 @@ impl Agents {
                     &hash,
                     Some(&backlog.turn_kind),
                 )
+                .await;
+        }
+        if enqueue {
+            return self
+                .hold(app, process_id, &message_id, &resolved, &hash, Some("send"))
                 .await;
         }
         record(
@@ -806,7 +833,7 @@ impl Agents {
     ) -> AppResult<()> {
         self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
-        let _sending = chain.lock().await;
+        let _sending = chain.write().await;
         let activity: Option<String> =
             sqlx::query_scalar("select activity from processes where id = ?")
                 .bind(process_id)
@@ -856,7 +883,7 @@ impl Agents {
     ) -> AppResult<serde_json::Value> {
         let session_id = self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
-        let _sending = chain.lock().await;
+        let _sending = chain.write().await;
         self.ensure_awake(app, process_id).await?;
         let compacting = matches!(&command, Command::Compact)
             || matches!(&command, Command::Command { name, .. } if name == "compact");
@@ -1138,6 +1165,13 @@ pub(super) fn accepted(message_id: &str) -> AgentSent {
 }
 
 pub(super) fn held_result(message_id: &str, turn_kind: &str) -> AgentSent {
+    if turn_kind == "send" {
+        return AgentSent {
+            delivery: DeliveryOutcome::Held,
+            message_id: Some(message_id.to_owned()),
+            error: None,
+        };
+    }
     let turn = match turn_kind {
         "review" => "review".to_owned(),
         "compact" => "compaction".to_owned(),

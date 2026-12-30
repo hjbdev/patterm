@@ -216,7 +216,7 @@ async fn resume_agent(app: &App, input: Conversation) -> AppResult<HistoryResume
 /// until the close and is refused rather than stopped mid-turn.
 async fn close_if_still_empty(app: &App, process_id: &str, since: &str) -> Option<String> {
     let chain = app.agents.send_chain(process_id);
-    let _admission = chain.lock().await;
+    let _admission = chain.write().await;
     if !still_empty(&app.agents, Some(app), process_id, since).await {
         return None;
     }
@@ -302,7 +302,7 @@ async fn replaceable(
     // Decided with prompt admission held, so a send already in flight is
     // visible rather than racing the launch.
     let chain = app.agents.send_chain(process_id);
-    let _admission = chain.lock().await;
+    let _admission = chain.write().await;
     Ok(still_empty(&app.agents, Some(app), process_id, since).await)
 }
 

@@ -2006,7 +2006,8 @@ pub(crate) fn queue_summary(value: &str) -> String {
 
 fn queue_row(s: &AppState, entry: &QueuedMessage, mobile: bool) -> El {
     let c = ds::c();
-    let busy = s.conversation.is_responding(&format!("queue:{}", entry.id));
+    let busy = entry.reason.as_deref() == Some("sending")
+        || s.conversation.is_responding(&format!("queue:{}", entry.id));
     let cannot_reply = s.conversation.observing || s.conversation_ended();
     let unconfirmed = entry.delivery == QueueDelivery::Unconfirmed;
     let action_h = if mobile { 44.0 } else { 24.0 };

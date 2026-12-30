@@ -104,6 +104,9 @@ pub struct AgentRequest {
 /// the same content is answered, not sent twice.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentSend {
+    /// Acknowledge durable admission before waiting for a native receipt.
+    #[serde(default)]
+    pub enqueue: bool,
     pub process_id: String,
     pub message_id: String,
     pub text: String,
