@@ -1629,8 +1629,9 @@ impl AppState {
         {
             self.settings_ensure_sandboxes();
         }
-        if self.settings.section == SettingsSection::AutoMode
-            || (searching && SettingsSection::AutoMode.matches(&query))
+        if self.settings.loaded
+            && (self.settings.section == SettingsSection::AutoMode
+                || (searching && SettingsSection::AutoMode.matches(&query)))
         {
             self.settings_ensure_auto_mode();
         }
