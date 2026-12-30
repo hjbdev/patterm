@@ -85,6 +85,7 @@ struct Configuration {
     launch: i64,
     origin: String,
     bridge: Option<Arc<Bridge>>,
+    mcp_overlay: Option<GlobalRef>,
 }
 
 fn lock() -> MutexGuard<'static, Configuration> {
@@ -126,6 +127,7 @@ pub extern "system" fn Java_dev_patterm_client_MainActivity_configure(
         origin,
         launch,
         bridge: None,
+        mcp_overlay: None,
     };
     let Ok(vm) = env.get_java_vm() else {
         return;
@@ -141,6 +143,34 @@ pub extern "system" fn Java_dev_patterm_client_MainActivity_configure(
     };
 
     lock().bridge = Some(Arc::new(Bridge { vm, store }));
+}
+
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_patterm_client_MainActivity_attachMcpAppOverlay(
+    env: JNIEnv,
+    _activity: JObject,
+    overlay: JObject,
+) {
+    let global = (!overlay.is_null()).then(|| env.new_global_ref(overlay).ok()).flatten();
+    lock().mcp_overlay = global;
+}
+
+pub(crate) fn with_mcp_overlay<F>(f: F)
+where
+    F: FnOnce(&mut JNIEnv, &JObject),
+{
+    let (bridge, overlay) = {
+        let config = lock();
+        (config.bridge.clone(), config.mcp_overlay.clone())
+    };
+    let (Some(bridge), Some(overlay)) = (bridge, overlay) else {
+        return;
+    };
+    let Ok(mut env) = bridge.vm.attach_current_thread() else {
+        return;
+    };
+    f(&mut env, overlay.as_obj());
 }
 
 /// The session cookie saved for `origin`, if the server still matches the stored record.

@@ -460,8 +460,28 @@ async function bootStandalone() {
     return;
   }
   const sha256 = match[1];
-  const host = new URLSearchParams(location.search).get('host');
+  const params = new URLSearchParams(location.search);
+  const host = params.get('host');
+  const embed = params.get('embed') === '1';
   const query = hostQuery(host);
+  if (embed) {
+    document.body.classList.add('embed');
+  }
+
+  // Optional native bridge installed by Desktop CEF OSR or Android WebView on
+  // the host document only (never reachable from the opaque-origin guest).
+  function nativeBridge() {
+    return window.__pattermNativeBridge || null;
+  }
+  const nativeMessageWaiters = new Map();
+  let nextNativeMessageToken = 1;
+  window.__pattermNativeResolveMessage = (token, accepted) => {
+    const resolve = nativeMessageWaiters.get(token);
+    if (resolve) {
+      nativeMessageWaiters.delete(token);
+      resolve(Boolean(accepted));
+    }
+  };
 
   let figure;
   try {
@@ -518,10 +538,28 @@ async function bootStandalone() {
 
   function applyFullscreen(next) {
     fullscreen = next;
-    mainEl.classList.toggle('fullscreen', fullscreen);
-    btnFullscreen.textContent = fullscreen ? 'Exit fullscreen' : 'Fullscreen';
+    if (!embed) {
+      mainEl.classList.toggle('fullscreen', fullscreen);
+      btnFullscreen.textContent = fullscreen ? 'Exit fullscreen' : 'Fullscreen';
+    }
     if (mounted) mounted.setDisplayMode(fullscreen ? 'fullscreen' : 'inline');
   }
+
+  window.__pattermNativeSetDisplayMode = (mode) => {
+    applyFullscreen(mode === 'fullscreen');
+  };
+  window.__pattermNativeTeardown = async () => {
+    for (const [, resolve] of nativeMessageWaiters) resolve(false);
+    nativeMessageWaiters.clear();
+    if (mounted) {
+      await mounted.destroy();
+      mounted = null;
+    }
+    const bridge = nativeBridge();
+    if (bridge && typeof bridge.onTeardownComplete === 'function') {
+      bridge.onTeardownComplete();
+    }
+  };
 
   btnSource.addEventListener('click', () => {
     sourceOpen = !sourceOpen;
@@ -536,12 +574,28 @@ async function bootStandalone() {
     host,
     displayMode: 'inline',
     onSizeChanged(height) {
-      if (!fullscreen) {
+      const bridge = nativeBridge();
+      if (embed && bridge && typeof bridge.onSizeChanged === 'function') {
+        bridge.onSizeChanged(height);
+      } else if (!fullscreen && !embed) {
         stage.style.height = `${height}px`;
       }
     },
     onDisplayModeChanged(mode) {
+      const bridge = nativeBridge();
+      if (embed && bridge && typeof bridge.onDisplayModeChanged === 'function') {
+        bridge.onDisplayModeChanged(mode);
+      }
       applyFullscreen(mode === 'fullscreen');
+    },
+    onOpenLink(url) {
+      const bridge = nativeBridge();
+      if (embed && bridge && typeof bridge.onOpenLink === 'function') {
+        bridge.onOpenLink(url);
+        return true;
+      }
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return true;
     },
     onConfirmToolCall(req) {
       return askConfirm(
@@ -551,6 +605,14 @@ async function bootStandalone() {
       );
     },
     onMessage(text) {
+      const bridge = nativeBridge();
+      if (embed && bridge && typeof bridge.onMessage === 'function') {
+        const token = nextNativeMessageToken++;
+        return new Promise((resolve) => {
+          nativeMessageWaiters.set(token, resolve);
+          bridge.onMessage(text, token);
+        });
+      }
       return askConfirm(
         'App requested a chat message (copy from standalone view)',
         text,

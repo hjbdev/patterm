@@ -17,6 +17,8 @@ use super::hosts::on_host;
 use super::types::{ChatRow, FigureCreate, FigureKind, FigureSource};
 use super::{AppState, ConnState, Tab, url_encode_component};
 use crate::figure::{FigureAnswerRequest, NativeFigureHost, valid_figure_id};
+use crate::mcp_app_android::{self, AndroidAppEvent, AndroidAppSlot};
+use crate::mcp_app_desktop::{self, DesktopAppEvent};
 use crate::mcp_app_web::{self, WebAppSlot};
 use crate::net::NetCommand;
 
@@ -179,6 +181,8 @@ impl NativeFiguresState {
             && let Some(web_token) = staged.web_token
         {
             mcp_app_web::resolve_message(web_token, false);
+            mcp_app_desktop::resolve_message(&staged.slot_key, web_token, false);
+            mcp_app_android::resolve_message(&staged.slot_key, web_token, false);
         }
         inner.mcp_app_heights.clear();
         inner.mcp_app_fullscreen = None;
@@ -186,6 +190,8 @@ impl NativeFiguresState {
         inner.mcp_app_slots.clear();
         drop(inner);
         mcp_app_web::clear();
+        mcp_app_desktop::clear();
+        mcp_app_android::clear();
     }
 }
 
@@ -546,6 +552,48 @@ impl AppState {
         }
     }
 
+    /// Embedded URL (`/mcp-apps/{sha256}?embed=1`) loaded by the desktop CEF
+    /// OSR sidecar and Android inline WebView so Rune renders the card chrome.
+    pub(crate) fn mcp_app_embed_url_for_host(&self, sha256: &str, host: Option<&str>) -> String {
+        let local = local_hash(sha256);
+        let path = on_host(&format!("/mcp-apps/{local}"), host);
+        let base = self.server_url.trim_end_matches('/');
+        let url = if base.is_empty() {
+            path
+        } else {
+            format!("{base}{path}")
+        };
+        if url.contains('?') {
+            format!("{url}&embed=1")
+        } else {
+            format!("{url}?embed=1")
+        }
+    }
+
+    pub(crate) fn mcp_app_slot_rect(&self, slot_key: &str) -> Option<[f32; 4]> {
+        self.figures.inner.borrow().mcp_app_slots.get(slot_key).map(|slot| slot.rect)
+    }
+
+    /// Scheme + host (+ port) of Patterm's own server URL for host-origin cookie
+    /// and bridge isolation in desktop CEF OSR and Android WebView.
+    pub(crate) fn mcp_app_host_origin(&self) -> String {
+        let trimmed = self.server_url.trim().trim_end_matches('/');
+        if let Some(scheme_end) = trimmed.find("://") {
+            let after_scheme = &trimmed[scheme_end + 3..];
+            if let Some(path_start) = after_scheme.find('/') {
+                return trimmed[..scheme_end + 3 + path_start].to_owned();
+            }
+        }
+        trimmed.to_owned()
+    }
+
+    pub(crate) fn mcp_app_fullscreen_entry(&self) -> Option<(String, Rc<StoredMcpAppFigure>)> {
+        let inner = self.figures.inner.borrow();
+        let key = inner.mcp_app_fullscreen.as_ref()?;
+        let slot = inner.mcp_app_slots.get(key)?;
+        Some((key.clone(), slot.figure.clone()))
+    }
+
     pub(crate) fn mcp_app_height(&self, slot_key: &str) -> f32 {
         self.figures
             .inner
@@ -574,23 +622,34 @@ impl AppState {
     }
 
     pub(crate) fn mcp_app_set_fullscreen(&mut self, slot_key: &str, fullscreen: bool) {
-        {
+        let previous = {
             let mut inner = self.figures.inner.borrow_mut();
+            let prev = inner.mcp_app_fullscreen.clone();
             if fullscreen {
                 inner.mcp_app_fullscreen = Some(slot_key.to_owned());
             } else if inner.mcp_app_fullscreen.as_deref() == Some(slot_key) {
                 inner.mcp_app_fullscreen = None;
             }
+            prev
+        };
+        if let Some(prev) = previous
+            && prev != slot_key
+        {
+            mcp_app_desktop::set_display_mode(&prev, false);
         }
+        mcp_app_desktop::set_display_mode(slot_key, fullscreen);
         self.mcp_app_sync_web_overlays();
     }
 
     pub(crate) fn mcp_app_close_fullscreen(&mut self) -> bool {
-        let closed = self.figures.inner.borrow_mut().mcp_app_fullscreen.take().is_some();
-        if closed {
+        let closed = self.figures.inner.borrow_mut().mcp_app_fullscreen.take();
+        if let Some(key) = closed {
+            mcp_app_desktop::set_display_mode(&key, false);
             self.mcp_app_sync_web_overlays();
+            true
+        } else {
+            false
         }
-        closed
     }
 
     pub(crate) fn mcp_app_set_viewport(&mut self, rect: [f32; 4]) {
@@ -688,12 +747,16 @@ impl AppState {
         {
             if let Some(web_token) = staged.web_token {
                 mcp_app_web::resolve_message(web_token, false);
+                mcp_app_desktop::resolve_message(&staged.slot_key, web_token, false);
+                mcp_app_android::resolve_message(&staged.slot_key, web_token, false);
             }
             return false;
         }
         let sent = self.send_figure_answer_prompt(&staged.text);
         if let Some(web_token) = staged.web_token {
             mcp_app_web::resolve_message(web_token, sent);
+            mcp_app_desktop::resolve_message(&staged.slot_key, web_token, sent);
+            mcp_app_android::resolve_message(&staged.slot_key, web_token, sent);
         }
         sent
     }
@@ -714,6 +777,8 @@ impl AppState {
         };
         if let Some(web_token) = staged.web_token {
             mcp_app_web::resolve_message(web_token, false);
+            mcp_app_desktop::resolve_message(&staged.slot_key, web_token, false);
+            mcp_app_android::resolve_message(&staged.slot_key, web_token, false);
         }
         true
     }
@@ -801,11 +866,17 @@ impl AppState {
         let active_keys = self.active_mcp_app_slot_keys();
         let (viewport, slots) = {
             let mut inner = self.figures.inner.borrow_mut();
+            if let Some(fs_key) = inner.mcp_app_fullscreen.as_deref()
+                && self.expanded_rows.contains(&format!("{fs_key}:source"))
+            {
+                inner.mcp_app_fullscreen = None;
+            }
             let fullscreen_key = inner.mcp_app_fullscreen.clone();
             inner.mcp_app_slots.retain(|key, _| {
                 let source_open = self.expanded_rows.contains(&format!("{key}:source"));
-                fullscreen_key.as_deref() == Some(key.as_str())
-                    || (!source_open && active_keys.contains(key))
+                !source_open
+                    && (fullscreen_key.as_deref() == Some(key.as_str())
+                        || active_keys.contains(key))
             });
             let slots: Vec<WebAppSlot> = inner
                 .mcp_app_slots
@@ -822,6 +893,50 @@ impl AppState {
             (inner.mcp_app_viewport, slots)
         };
         mcp_app_web::sync(visible, viewport, &slots);
+
+        // Android: sync inline hardened WebView overlays over JNI.
+        if cfg!(target_os = "android") {
+            let host_origin = self.mcp_app_host_origin();
+            let android_slots: Vec<AndroidAppSlot> = slots
+                .iter()
+                .map(|slot| AndroidAppSlot {
+                    key: slot.key.clone(),
+                    sha256: slot.sha256.clone(),
+                    url: self.mcp_app_embed_url_for_host(&slot.sha256, slot.host.as_deref()),
+                    host_origin: host_origin.clone(),
+                    title: slot.figure.title.clone(),
+                    rect: slot.rect,
+                    fullscreen: slot.fullscreen,
+                })
+                .collect();
+            mcp_app_android::sync(visible, viewport, &android_slots);
+        }
+
+        // Desktop: lazily manage CEF OSR sidecar views without reparenting.
+        if !cfg!(any(target_arch = "wasm32", target_os = "android")) {
+            let retained: std::collections::HashSet<String> =
+                slots.iter().map(|s| s.key.clone()).collect();
+            mcp_app_desktop::retain_slots(&retained);
+            if !slots.is_empty() && mcp_app_desktop::is_available() {
+                let host_origin = self.mcp_app_host_origin();
+                let cookie = self.net.as_ref().and_then(|n| n.session_cookie());
+                for slot in &slots {
+                    let w = (slot.rect[2].round() as u32).max(240);
+                    let h = (slot.rect[3].round() as u32).max(120);
+                    let url = self.mcp_app_embed_url_for_host(&slot.sha256, slot.host.as_deref());
+                    mcp_app_desktop::ensure_slot(
+                        &slot.key,
+                        &slot.sha256,
+                        &url,
+                        &host_origin,
+                        cookie.clone(),
+                        w,
+                        h,
+                        1.0,
+                    );
+                }
+            }
+        }
     }
 
     fn ensure_template(&self, host: Option<&str>, name: &str, version: u32) -> Resource<String> {
@@ -1153,10 +1268,64 @@ impl AppState {
         {
             if let Some(web_token) = staged.web_token {
                 mcp_app_web::resolve_message(web_token, false);
+                mcp_app_desktop::resolve_message(&staged.slot_key, web_token, false);
+                mcp_app_android::resolve_message(&staged.slot_key, web_token, false);
             }
             changed = true;
         }
-        // Sync visible MCP App DOM iframe overlays on wasm32.
+        // Drain desktop CEF OSR sidecar events.
+        for ev in mcp_app_desktop::poll_events() {
+            changed = true;
+            match ev {
+                DesktopAppEvent::FrameUpdated { .. } | DesktopAppEvent::Error { .. } => {}
+                DesktopAppEvent::SizeChanged { slot_key, height } => {
+                    self.mcp_app_set_height(&slot_key, height);
+                }
+                DesktopAppEvent::DisplayModeChanged {
+                    slot_key,
+                    fullscreen,
+                } => {
+                    self.mcp_app_set_fullscreen(&slot_key, fullscreen);
+                }
+                DesktopAppEvent::Message {
+                    slot_key,
+                    text,
+                    token,
+                } => {
+                    if !self.mcp_app_stage_message(&slot_key, text, Some(token)) {
+                        mcp_app_desktop::resolve_message(&slot_key, token, false);
+                    }
+                }
+                DesktopAppEvent::OpenLink { url } => {
+                    let _ = tx.open_url_then(&url, |_: &mut AppState, _, _| {});
+                }
+            }
+        }
+        // Drain Android WebView reverse JNI events.
+        for ev in mcp_app_android::poll_events() {
+            changed = true;
+            match ev {
+                AndroidAppEvent::SizeChanged { slot_key, height } => {
+                    self.mcp_app_set_height(&slot_key, height);
+                }
+                AndroidAppEvent::DisplayModeChanged {
+                    slot_key,
+                    fullscreen,
+                } => {
+                    self.mcp_app_set_fullscreen(&slot_key, fullscreen);
+                }
+                AndroidAppEvent::Message {
+                    slot_key,
+                    text,
+                    token,
+                } => {
+                    if !self.mcp_app_stage_message(&slot_key, text, Some(token)) {
+                        mcp_app_android::resolve_message(&slot_key, token, false);
+                    }
+                }
+            }
+        }
+        // Sync visible MCP App inline overlays (WASM DOM, Android WebView, Desktop CEF OSR).
         self.mcp_app_sync_web_overlays();
         changed
     }
@@ -1575,6 +1744,15 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             s.mcp_app_open_url(&hash),
             format!("http://127.0.0.1:8787/mcp-apps/{hash}")
         );
+        assert_eq!(
+            s.mcp_app_embed_url_for_host(&hash, None),
+            format!("http://127.0.0.1:8787/mcp-apps/{hash}?embed=1")
+        );
+        assert_eq!(
+            s.mcp_app_embed_url_for_host(&hash, Some("workstation")),
+            format!("http://127.0.0.1:8787/mcp-apps/{hash}?host=workstation&embed=1")
+        );
+        assert_eq!(s.mcp_app_host_origin(), "http://127.0.0.1:8787");
         assert!(matches!(s.mcp_app_card(&hash), McpAppCardData::Loading));
         let request_id = {
             let inner = s.figures.inner.borrow();

@@ -1,9 +1,13 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Vendored upstream code: built through [patch.crates-io], never formatted or
-# linted as Patterm's own.
-exclude = ["crates/patterm-terminal/vendor"]
+# Vendored upstream code and the lazy-built CEF OSR browser-engine sidecar
+# (built on demand via `scripts/build-browser-engine.sh`, keeping default
+# workspace builds free of Chromium/CEF dependencies).
+exclude = [
+    "crates/patterm-terminal/vendor",
+    "crates/patterm-browser-engine",
+]
 
 [workspace.package]
 edition = "2024"

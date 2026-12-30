@@ -38,6 +38,7 @@ pub struct NativeNet {
     sink: EventSink,
     tx: UnboundedSender<(u64, NetCommand)>,
     socket: Arc<AtomicU64>,
+    cookie: Arc<Mutex<Option<String>>>,
 }
 
 // Rasterise a bounded local image into the small 64px PNG that leaves the
@@ -135,6 +136,12 @@ impl NativeNet {
         let events = sink.clone();
         #[cfg(target_os = "android")]
         let launch = crate::android::launch();
+        #[cfg(target_os = "android")]
+        let restored = crate::android::load_cookie(&origin_of(&server_url));
+        #[cfg(not(target_os = "android"))]
+        let restored = None;
+        let cookie = Arc::new(Mutex::new(restored));
+        let shared_cookie = cookie.clone();
         std::thread::Builder::new()
             .name("patterm-ui-net".to_owned())
             .spawn(move || {
@@ -147,6 +154,7 @@ impl NativeNet {
                     rx,
                     sink,
                     next,
+                    shared_cookie,
                     #[cfg(target_os = "android")]
                     launch,
                 ));
@@ -156,7 +164,12 @@ impl NativeNet {
             tx,
             socket,
             sink: events,
+            cookie,
         }
+    }
+
+    pub fn session_cookie(&self) -> Option<String> {
+        self.cookie.lock().ok().and_then(|c| c.clone()).filter(|c| !c.trim().is_empty())
     }
 
     pub fn send(&self, cmd: NetCommand) {
@@ -229,7 +242,7 @@ struct SharedHttp {
     /// The session cookie for this server, restored from the Android Keystore or the desktop
     /// keyring. Kept here, not in reqwest's jar, so HTTP and the WebSocket share and forget it
     /// together.
-    cookie: Mutex<Option<String>>,
+    cookie: Arc<Mutex<Option<String>>>,
     auth: tokio::sync::watch::Sender<()>,
     /// Queued and running `GET`s. Locked only for bookkeeping, never across an await or a sink call.
     gets: Mutex<GetScheduler<tokio::task::AbortHandle>>,
@@ -382,15 +395,12 @@ async fn run_loop(
     mut rx: UnboundedReceiver<(u64, NetCommand)>,
     sink: EventSink,
     socket: Arc<AtomicU64>,
+    cookie: Arc<Mutex<Option<String>>>,
     #[cfg(target_os = "android")] launch: i64,
 ) {
     let origin = origin_of(&server_url);
     let ws_url = ws_url_of(&server_url, &crate::state::uuid::new_v4());
-    #[cfg(target_os = "android")]
-    let restored = crate::android::load_cookie(&origin);
     // The keyring can ask to be unlocked, so it is read only once the server wants a sign-in.
-    #[cfg(not(target_os = "android"))]
-    let restored = None;
     #[cfg(not(target_os = "android"))]
     let saved = saved_session::SavedSession::new(origin.clone());
     #[cfg(not(target_os = "android"))]
@@ -405,7 +415,7 @@ async fn run_loop(
         sink: sink.clone(),
         timings: Timings::from_env(),
         auth: tokio::sync::watch::channel(()).0,
-        cookie: Mutex::new(restored),
+        cookie,
         gets: Mutex::new(GetScheduler::default()),
     });
 
@@ -1405,7 +1415,7 @@ mod tests {
             sink: std::sync::Arc::new(|_| {}),
             timings: Timings::disabled(),
             auth: tokio::sync::watch::channel(()).0,
-            cookie: Mutex::new(Some("patterm_session=old".into())),
+            cookie: Arc::new(Mutex::new(Some("patterm_session=old".into()))),
             gets: Mutex::new(GetScheduler::default()),
         };
         let sent = shared.cookie_header();
@@ -1462,7 +1472,7 @@ mod tests {
                     sink: Arc::new(|_| {}),
                     timings: Timings::disabled(),
                     auth: tokio::sync::watch::channel(()).0,
-                    cookie: Mutex::new(None),
+                    cookie: Arc::new(Mutex::new(None)),
                     gets: Mutex::new(GetScheduler::default()),
                 };
                 // Each connection answers once, then goes quiet, like one whose network has gone.
@@ -1505,7 +1515,7 @@ mod tests {
             sink: Arc::new(move |event| tx.send(event).unwrap()),
             timings: Timings::disabled(),
             auth: tokio::sync::watch::channel(()).0,
-            cookie: Mutex::new(None),
+            cookie: Arc::new(Mutex::new(None)),
             gets: Mutex::new(GetScheduler::default()),
         };
         tokio::runtime::Builder::new_current_thread()

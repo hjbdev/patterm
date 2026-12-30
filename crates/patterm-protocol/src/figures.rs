@@ -251,3 +251,140 @@ pub struct McpAppResourceReadRequest {
 pub struct McpAppResourceReadResponse {
     pub contents: Vec<Value>,
 }
+
+/// Mouse button identifiers forwarded to the desktop CEF OSR sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAppMouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Keyboard event phases forwarded to the desktop CEF OSR sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAppKeyKind {
+    KeyDown,
+    KeyUp,
+    Char,
+}
+
+/// Line-delimited JSON commands sent over stdin from `patterm-ui` (desktop) to
+/// the lazy out-of-process `patterm-browser-engine` CEF OSR sidecar.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum McpAppEngineCommand {
+    Open {
+        slot_key: String,
+        url: String,
+        host_origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cookie: Option<String>,
+        shm_path: String,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    },
+    Resize {
+        slot_key: String,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    },
+    MouseMove {
+        slot_key: String,
+        x: i32,
+        y: i32,
+        leave: bool,
+        modifiers: u32,
+    },
+    MouseButton {
+        slot_key: String,
+        x: i32,
+        y: i32,
+        button: McpAppMouseButton,
+        up: bool,
+        click_count: i32,
+        modifiers: u32,
+    },
+    Wheel {
+        slot_key: String,
+        x: i32,
+        y: i32,
+        delta_x: i32,
+        delta_y: i32,
+        modifiers: u32,
+    },
+    Key {
+        slot_key: String,
+        kind: McpAppKeyKind,
+        windows_key_code: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        character: Option<char>,
+        modifiers: u32,
+    },
+    Text {
+        slot_key: String,
+        text: String,
+    },
+    Focus {
+        slot_key: String,
+        focused: bool,
+    },
+    SetDisplayMode {
+        slot_key: String,
+        fullscreen: bool,
+    },
+    ResolveMessage {
+        slot_key: String,
+        token: u32,
+        accepted: bool,
+    },
+    Close {
+        slot_key: String,
+    },
+    Shutdown,
+}
+
+/// Line-delimited JSON events emitted over stdout by `patterm-browser-engine`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum McpAppEngineEvent {
+    Ready {
+        version: String,
+    },
+    /// Tightly-packed RGBA8 pixels have been written to the slot's shared-memory file.
+    Frame {
+        slot_key: String,
+        width: u32,
+        height: u32,
+        seq: u64,
+        byte_len: usize,
+    },
+    SizeChanged {
+        slot_key: String,
+        height: f32,
+    },
+    DisplayModeChanged {
+        slot_key: String,
+        fullscreen: bool,
+    },
+    Message {
+        slot_key: String,
+        text: String,
+        token: u32,
+    },
+    OpenLink {
+        slot_key: String,
+        url: String,
+    },
+    Closed {
+        slot_key: String,
+    },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot_key: Option<String>,
+        message: String,
+    },
+}

@@ -15,6 +15,8 @@ pub mod ds;
 pub mod figure;
 pub mod fonts;
 pub mod history;
+pub mod mcp_app_android;
+pub mod mcp_app_desktop;
 pub mod mcp_app_web;
 pub mod motion;
 pub mod net;
@@ -630,6 +632,8 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
             crate::state::attachment_preview::set_waker(waker.clone());
             crate::state::settings::notifications::set_waker(waker.clone());
             s.figures.set_waker(waker.clone());
+            crate::mcp_app_desktop::set_waker(waker.clone());
+            crate::mcp_app_android::set_waker(waker.clone());
             s.figure.set_waker(waker);
         }),
         poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),

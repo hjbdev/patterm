@@ -439,7 +439,10 @@ fn mcp_app_card(
                         .single_line(),
                 );
 
-            if cfg!(target_arch = "wasm32") {
+            let inline_capable = cfg!(target_arch = "wasm32")
+                || cfg!(target_os = "android")
+                || crate::mcp_app_desktop::is_available();
+            if inline_capable {
                 let fs_key = key.to_owned();
                 let fs_label = if is_fullscreen { "Inline" } else { "Expand" };
                 header = header.child(
@@ -557,7 +560,7 @@ fn mcp_app_card(
                                 .selectable(true),
                         ),
                 );
-            } else if cfg!(target_arch = "wasm32") {
+            } else if cfg!(target_arch = "wasm32") || cfg!(target_os = "android") {
                 let slot_key = key.to_owned();
                 let fig_for_layout = figure.clone();
                 let height = s.mcp_app_height(key);
@@ -591,6 +594,43 @@ fn mcp_app_card(
                                 .wrap(),
                         ),
                 );
+            } else if crate::mcp_app_desktop::is_available() {
+                let height = s.mcp_app_height(key);
+                let border = if figure.prefers_border == Some(false) {
+                    0.0
+                } else {
+                    1.0
+                };
+                if is_fullscreen {
+                    // The live desktop CEF OSR canvas is mounted in
+                    // `desktop_mcp_app_fullscreen_layer` under the same slot
+                    // key so inline layout does not fight fullscreen sizing.
+                    card = card.child(
+                        col()
+                            .key(format!("{key}:desktop-fullscreen-placeholder"))
+                            .w_full()
+                            .min_w(0.0)
+                            .h(height)
+                            .radius(r::MD)
+                            .fill(c.composer_bg)
+                            .border(border, c.border_subtle)
+                            .padding(12.0)
+                            .center()
+                            .child(
+                                text("Expanded to fullscreen")
+                                    .font(crate::ds::ty::caption())
+                                    .color(c.text_muted),
+                            ),
+                    );
+                } else {
+                    card = card.child(desktop_mcp_app_canvas(
+                        key,
+                        &figure,
+                        &csp_label,
+                        Some(height),
+                        border,
+                    ));
+                }
             } else {
                 let preview = mcp_app_fallback_preview(&figure);
                 let url = open_url.clone();
@@ -719,6 +759,288 @@ fn mcp_app_message_confirmation_bar(
                     .key(format!("{key}:send")),
                 ),
         )
+}
+
+/// Desktop inline CEF OSR pixel canvas inside Rune (`el().pixels_fit`).
+///
+/// Renders frames directly inside Rune's own `wgpu` pass so scroll clipping,
+/// rounded corners, modals, and popovers composite cleanly without native
+/// child-window airspace bugs.
+fn desktop_mcp_app_canvas(
+    key: &str,
+    figure: &std::rc::Rc<patterm_protocol::figures::StoredMcpAppFigure>,
+    csp_label: &str,
+    fixed_height: Option<f32>,
+    border: f32,
+) -> El {
+    let c = ds::c();
+    let slot_key_layout = key.to_owned();
+    let fig_for_layout = figure.clone();
+
+    let mut stage = rune::el()
+        .key(format!("{key}:desktop-osr"))
+        .w_full()
+        .min_w(0.0)
+        .radius(if fixed_height.is_some() { r::MD } else { 0.0 })
+        .fill(c.composer_bg)
+        .border(border, c.border_subtle)
+        .focusable(true)
+        .focus_on_press()
+        .on_drawn_layout_tx(move |st: &mut AppState, rect, tx| {
+            st.mcp_app_register_slot(slot_key_layout.clone(), fig_for_layout.clone(), rect);
+            tx.live_only();
+        });
+
+    if let Some(h) = fixed_height {
+        stage = stage.h(h);
+    } else {
+        stage = stage.grow(1.0).min_h(0.0);
+    }
+
+    if let Some((pixels, [fw, fh])) = crate::mcp_app_desktop::slot_frame(key) {
+        let drag_key = key.to_owned();
+        let move_key = key.to_owned();
+        let wheel_key = key.to_owned();
+        let key_slot = key.to_owned();
+        stage = stage
+            .role("img")
+            .label(figure.title.clone())
+            .pixels_fit(&pixels, rune::SurfaceFit::Fill)
+            .on_drag(move |_: &mut AppState, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                let (x, y) = map_osr_point(drag.x, drag.y, drag.w, drag.h, fw, fh);
+                let clicks = drag.clicks.clamp(1, 3) as i32;
+                match drag.phase {
+                    rune::Phase::Down => {
+                        crate::mcp_app_desktop::send_focus(&drag_key, true);
+                        crate::mcp_app_desktop::send_mouse_button(
+                            &drag_key,
+                            x,
+                            y,
+                            patterm_protocol::figures::McpAppMouseButton::Left,
+                            false,
+                            clicks,
+                            0,
+                        );
+                    }
+                    rune::Phase::Move => {
+                        crate::mcp_app_desktop::send_mouse_move(&drag_key, x, y, false, 16);
+                        tx.instant();
+                    }
+                    rune::Phase::Up => {
+                        crate::mcp_app_desktop::send_mouse_button(
+                            &drag_key,
+                            x,
+                            y,
+                            patterm_protocol::figures::McpAppMouseButton::Left,
+                            true,
+                            clicks,
+                            0,
+                        );
+                    }
+                }
+            })
+            .on_pointer_move_local(
+                move |_: &mut AppState, ev: rune::PointerEvent, _: &mut rune::Tx| {
+                    if !ev.pressing && !ev.touch() {
+                        let (x, y) = map_osr_point(ev.x, ev.y, ev.w, ev.h, fw, fh);
+                        crate::mcp_app_desktop::send_mouse_move(&move_key, x, y, false, 0);
+                    }
+                },
+            )
+            .on_wheel(move |st: &mut AppState, ev: rune::WheelEvent, _: &mut rune::Tx| {
+                let (x, y) = match st.mcp_app_slot_rect(&wheel_key) {
+                    Some([_, _, sw, sh]) => map_osr_point(ev.x, ev.y, sw, sh, fw, fh),
+                    None => (ev.x.round().max(0.0) as i32, ev.y.round().max(0.0) as i32),
+                };
+                let dx = (-ev.dx).round().clamp(-2000.0, 2000.0) as i32;
+                let dy = (-ev.dy).round().clamp(-2000.0, 2000.0) as i32;
+                crate::mcp_app_desktop::send_wheel(
+                    &wheel_key,
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    cef_modifiers(&ev.mods),
+                );
+                true
+            })
+            .on_key(move |_: &mut AppState, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                forward_osr_key(&key_slot, ev)
+            });
+    } else if let Some(err) = crate::mcp_app_desktop::slot_error(key) {
+        stage = stage.padding(12.0).child(
+            text(format!("Browser engine error: {err}"))
+                .font(crate::ds::ty::caption())
+                .color(c.danger)
+                .wrap(),
+        );
+    } else {
+        stage = stage.padding(12.0).child(
+            text(format!("Starting sandboxed view… · {csp_label}"))
+                .font(crate::ds::ty::caption())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    stage
+}
+
+/// Full-window Rune overlay when a desktop CEF OSR MCP App enters fullscreen.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+pub(crate) fn desktop_mcp_app_fullscreen_layer(
+    s: &AppState,
+    key: &str,
+    figure: &std::rc::Rc<patterm_protocol::figures::StoredMcpAppFigure>,
+) -> El {
+    let c = ds::c();
+    let exit_key = key.to_owned();
+    let csp_label = mcp_app_csp_summary(&figure.csp);
+    let confirmation = s.mcp_app_message_confirmation(key);
+    let mut layer = col()
+        .key(format!("{key}:desktop-fullscreen"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(c.frame)
+        .child(
+            row()
+                .w_full()
+                .h(44.0)
+                .px(16.0)
+                .gap(10.0)
+                .center_y()
+                .fill(c.surface)
+                .child(
+                    text(figure.title.clone())
+                        .font(TextStyle::new(14.0, 560.0).lh(20.0))
+                        .color(c.primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(format!("{} · {csp_label}", figure.server_name))
+                        .font(crate::ds::ty::caption())
+                        .color(c.text_muted)
+                        .single_line(),
+                )
+                .child(
+                    row()
+                        .key(format!("{key}:desktop-fs-exit"))
+                        .role("button")
+                        .label("Exit fullscreen")
+                        .focusable(true)
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(r::SM)
+                        .fill(c.composer_bg)
+                        .border(1.0, c.border_strong)
+                        .hover_fill(c.row_hover)
+                        .on_press(move |st: &mut AppState, _: &mut rune::Tx| {
+                            st.mcp_app_set_fullscreen(&exit_key, false);
+                        })
+                        .child(
+                            text("Exit fullscreen")
+                                .font(crate::ds::ty::caption())
+                                .color(c.primary)
+                                .single_line(),
+                        ),
+                ),
+        )
+        .child(rune::el().w_full().h(1.0).fill(c.border_subtle))
+        .child(desktop_mcp_app_canvas(key, figure, &csp_label, None, 0.0));
+    if let Some(confirmation) = confirmation {
+        layer = layer.child(col().w_full().padding(12.0).fill(c.surface).child(
+            mcp_app_message_confirmation_bar(
+                format!("{key}:fs-msg-confirm"),
+                &figure.server_name,
+                confirmation,
+            ),
+        ));
+    }
+    layer
+}
+
+fn map_osr_point(x: f32, y: f32, w: f32, h: f32, fw: u32, fh: u32) -> (i32, i32) {
+    let px = if w > 0.0 {
+        ((x / w).clamp(0.0, 1.0) * fw as f32).round() as i32
+    } else {
+        x.round() as i32
+    };
+    let py = if h > 0.0 {
+        ((y / h).clamp(0.0, 1.0) * fh as f32).round() as i32
+    } else {
+        y.round() as i32
+    };
+    (px.max(0), py.max(0))
+}
+
+fn cef_modifiers(mods: &rune::Mods) -> u32 {
+    // CEF event flags: SHIFT=2, CTRL=4, ALT=8, COMMAND=128.
+    (if mods.shift { 1 << 1 } else { 0 })
+        | (if mods.ctrl { 1 << 2 } else { 0 })
+        | (if mods.alt { 1 << 3 } else { 0 })
+        | (if mods.logo { 1 << 7 } else { 0 })
+}
+
+fn forward_osr_key(slot_key: &str, ev: &rune::KeyEvent) -> bool {
+    use patterm_protocol::figures::McpAppKeyKind;
+    let mods = cef_modifiers(&ev.mods);
+    let shortcut = ev.mods.ctrl || ev.mods.logo;
+    match &ev.key {
+        rune::Key::Text(t) if t.chars().count() > 1 => {
+            crate::mcp_app_desktop::send_text(slot_key, t.clone());
+            true
+        }
+        rune::Key::Text(t) => {
+            let Some(ch) = t.chars().next() else {
+                return false;
+            };
+            let vk = if ch == ' ' {
+                32
+            } else if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_uppercase() as i32
+            } else {
+                ch as i32
+            };
+            crate::mcp_app_desktop::send_key(slot_key, McpAppKeyKind::KeyDown, vk, None, mods);
+            if !shortcut {
+                crate::mcp_app_desktop::send_key(
+                    slot_key,
+                    McpAppKeyKind::Char,
+                    ch as i32,
+                    Some(ch),
+                    mods,
+                );
+            }
+            crate::mcp_app_desktop::send_key(slot_key, McpAppKeyKind::KeyUp, vk, None, mods);
+            true
+        }
+        rune::Key::Enter => {
+            crate::mcp_app_desktop::send_key(slot_key, McpAppKeyKind::KeyDown, 13, None, mods);
+            crate::mcp_app_desktop::send_key(slot_key, McpAppKeyKind::Char, 13, Some('\r'), mods);
+            crate::mcp_app_desktop::send_key(slot_key, McpAppKeyKind::KeyUp, 13, None, mods);
+            true
+        }
+        rune::Key::Backspace => send_special_key(slot_key, 8, mods),
+        rune::Key::Tab => send_special_key(slot_key, 9, mods),
+        rune::Key::Escape => false, // Let Rune exit fullscreen / dismiss modals.
+        rune::Key::Left => send_special_key(slot_key, 37, mods),
+        rune::Key::Up => send_special_key(slot_key, 38, mods),
+        rune::Key::Right => send_special_key(slot_key, 39, mods),
+        rune::Key::Down => send_special_key(slot_key, 40, mods),
+        rune::Key::Home => send_special_key(slot_key, 36, mods),
+        rune::Key::End => send_special_key(slot_key, 35, mods),
+        rune::Key::PageUp => send_special_key(slot_key, 33, mods),
+        rune::Key::PageDown => send_special_key(slot_key, 34, mods),
+        rune::Key::Delete => send_special_key(slot_key, 46, mods),
+        _ => false,
+    }
+}
+
+fn send_special_key(slot_key: &str, vk: i32, mods: u32) -> bool {
+    use patterm_protocol::figures::McpAppKeyKind;
+    crate::mcp_app_desktop::send_key(slot_key, McpAppKeyKind::KeyDown, vk, None, mods);
+    crate::mcp_app_desktop::send_key(slot_key, McpAppKeyKind::KeyUp, vk, None, mods);
+    true
 }
 
 fn mcp_app_csp_summary(csp: &McpAppCsp) -> String {

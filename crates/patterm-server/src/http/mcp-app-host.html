@@ -163,6 +163,37 @@
       border: 1px solid rgba(239, 68, 68, 0.4);
       color: #fca5a5;
     }
+    body.embed {
+      overflow: hidden;
+      height: 100vh;
+    }
+    body.embed .shell {
+      height: 100vh;
+      min-height: 0;
+    }
+    body.embed .bar {
+      display: none;
+    }
+    body.embed .main {
+      max-width: none;
+      padding: 0;
+      gap: 0;
+      min-height: 0;
+      height: 100%;
+    }
+    body.embed .stage {
+      border-radius: 0;
+      border: 0;
+      min-height: 0;
+      flex: 1;
+      height: 100%;
+    }
+    body.embed .banner {
+      border-radius: 0;
+      border-left: 0;
+      border-right: 0;
+      border-top: 0;
+    }
   </style>
 </head>
 <body>

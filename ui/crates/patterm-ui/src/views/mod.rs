@@ -173,6 +173,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
 
+    if !cfg!(any(target_arch = "wasm32", target_os = "android"))
+        && s.tab == Tab::Conversation
+        && let Some((fs_key, fs_fig)) = s.mcp_app_fullscreen_entry()
+    {
+        layer.push(figures::desktop_mcp_app_fullscreen_layer(s, &fs_key, &fs_fig));
+    }
+
     if s.show_waiting_notice() {
         // A connection notice is never a modal. Keep navigation, scrolling,
         // text selection and draft editing on the existing workspace.

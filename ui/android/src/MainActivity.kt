@@ -149,6 +149,12 @@ class ConnectActivity : Activity() {
 // This activity is private. Never take a server URL from an external intent.
 class MainActivity : RuneActivity() {
     private external fun configure(origin: String, launch: Long)
+    private external fun attachMcpAppOverlay(overlay: Any?)
+    private external fun onMcpAppSizeChanged(slotKey: String, height: Float)
+    private external fun onMcpAppDisplayMode(slotKey: String, fullscreen: Boolean)
+    private external fun onMcpAppMessage(slotKey: String, text: String, token: Int)
+    private var mcpAppOverlay: McpAppOverlay? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val origin = requireNotNull(serverOrigin(intent.getStringExtra("origin").orEmpty()))
         val launch = SessionStore.init(this, origin)
@@ -159,6 +165,18 @@ class MainActivity : RuneActivity() {
         setHasCamera(packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) &&
             Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(packageManager) != null)
         super.onCreate(savedInstanceState)
+        val overlay = McpAppOverlay(
+            activity = this,
+            serverOrigin = origin,
+            onSizeChanged = { key, height -> onMcpAppSizeChanged(key, height) },
+            onDisplayModeChanged = { key, fs -> onMcpAppDisplayMode(key, fs) },
+            onMessage = { key, text, token -> onMcpAppMessage(key, text, token) },
+        )
+        (findViewById<View>(android.R.id.content) as? FrameLayout)?.let { root ->
+            overlay.attachTo(root)
+            mcpAppOverlay = overlay
+            attachMcpAppOverlay(overlay)
+        }
         forwardFlickEndpoint()
         if (Build.VERSION.SDK_INT >= 30) followKeyboard()
         if (Build.VERSION.SDK_INT >= 34) installBackPreview()
@@ -310,6 +328,9 @@ class MainActivity : RuneActivity() {
     }
 
     override fun onDestroy() {
+        attachMcpAppOverlay(null)
+        mcpAppOverlay?.destroy()
+        mcpAppOverlay = null
         detachPreview?.invoke()
         super.onDestroy()
     }

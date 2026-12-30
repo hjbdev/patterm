@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Support for the official MCP Apps extension (`io.modelcontextprotocol/ui`, `2026-01-26`) folded into Figures alongside native Rune figures (`figure_render`): Patterm advertises `text/html;profile=mcp-app`, hides `app`-only tools from models, captures `ui://` app snapshots with per-app HTTP CSP and opaque-origin sandboxing, proxies pinned `tools/call` and `resources/read` requests under owner tool permissions, renders inline/fullscreen sandboxed apps in browser Rune with host-confirmed `ui/message`, and provides a standalone `/mcp-apps/{sha256}` host view for native desktop and Android clients.
+- Support for the official MCP Apps extension (`io.modelcontextprotocol/ui`, `2026-01-26`) folded into Figures alongside native Rune figures (`figure_render`): Patterm advertises `text/html;profile=mcp-app`, hides `app`-only tools from models, captures `ui://` app snapshots with per-app HTTP CSP and opaque-origin sandboxing, proxies pinned `tools/call` and `resources/read` requests under owner tool permissions, renders inline/fullscreen sandboxed apps in browser Rune (`<iframe>`), desktop Rune via a lazy out-of-process CEF OSR sidecar (`patterm-browser-engine`), and Android via hardened inline `WebView` overlays, with a standalone `/mcp-apps/{sha256}` fallback.
 - Auto mode now includes a Permissive threshold preset, per-metric threshold controls (0–100%) in Settings › Agents › Auto mode, and recorded classifier probability breakdowns in the Recent decisions log.
 
 ### Changed
