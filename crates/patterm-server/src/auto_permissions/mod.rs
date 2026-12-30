@@ -6,7 +6,6 @@
 
 pub mod broker;
 pub mod classifier;
-pub mod mcp_requests;
 pub mod path_policy;
 pub mod policy;
 
@@ -1001,6 +1000,7 @@ mod tests {
             "/workspace/repo",
             "repo",
             &[],
+            false,
             &view.settings,
             &mut snap,
         );
@@ -1075,6 +1075,7 @@ mod tests {
             &workspace.display().to_string(),
             "repo",
             &[],
+            false,
             &view.settings,
             &mut snap,
         );
@@ -1210,6 +1211,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            false,
             &view.settings,
             &mut vault_snap,
         );
@@ -1235,6 +1237,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            false,
             &view.settings,
             &mut pattern_snap,
         );
@@ -1258,6 +1261,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            false,
             &view.settings,
             &mut boundary_snap,
         );
@@ -1321,6 +1325,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            false,
             &view.settings,
             &mut mcp_secret_snap,
         );
@@ -1445,6 +1450,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            false,
             &view2.settings,
             &mut inflight_snap,
         );
@@ -1582,6 +1588,7 @@ mod tests {
             "/workspace/repo",
             "repo",
             &[],
+            false,
             &view.settings,
             &mut snap,
         );
@@ -1632,6 +1639,7 @@ mod tests {
             "/workspace/repo",
             "repo",
             &[],
+            false,
             &shadow_view.settings,
             &mut shadow_snap,
         );
@@ -1846,6 +1854,7 @@ mod tests {
             "/tmp",
             "demo",
             &[],
+            false,
             &view.settings,
             &mut snap,
         );

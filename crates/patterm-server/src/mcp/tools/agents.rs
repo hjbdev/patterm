@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::agents::start::{self, Request};
 use crate::error::{AppError, AppResult};
+use crate::mcp::permissions::ActionAsk;
 use crate::mcp::{Call, Registry};
 
 pub fn register(registry: &mut Registry) {
@@ -123,6 +124,11 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
         }));
     };
     let resuming = args.conversation_id.is_some();
+    if resuming && caller.process_id.is_none() {
+        return Err(AppError::refused(
+            "spawn_agent: resuming a conversation requires an active agent",
+        ));
+    }
     let instructions = instructions(
         &args.agent_instructions,
         args.prompt.as_deref(),
@@ -136,25 +142,139 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
     } else {
         caller.process_id.clone()
     };
-    if resuming {
-        if caller.process_id.is_none() {
-            return Err(AppError::refused(
-                "spawn_agent: resuming a conversation requires an active agent",
-            ));
-        }
-        let resumed = crate::agents::resume::resume(
+    let (prepared_resume, worktree_id) = if resuming {
+        let prepared = crate::agents::resume::prepare(
             &call.app,
             crate::agents::resume::Conversation {
                 conversation_id: args.conversation_id.clone().unwrap_or_default(),
-                project_id,
+                project_id: project_id.clone(),
                 actor_id: Some(caller.session_id.clone()),
                 parent_process_id: parent_process_id.clone(),
                 name: args.name.clone(),
-                initial_prompt: Some(instructions),
+                initial_prompt: Some(instructions.clone()),
                 replace_process_id: None,
             },
         )
         .await?;
+        let wt = prepared.worktree_id().map(str::to_owned);
+        (Some(prepared), wt)
+    } else {
+        let wt = match args.worktree_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(worktree_id) => Some(caller.worktree_for(&call.app.db, worktree_id).await?),
+            None => None,
+        };
+        (None, wt)
+    };
+    if (caller.is_assistant() || caller.is_bot())
+        && let Some(process_id) = caller.process_id.as_deref()
+        && call
+            .app
+            .bots
+            .has_external_context(&call.app.db, caller.bot_id.as_deref(), process_id)
+            .await
+    {
+        let project_meta: Option<(String, Option<String>)> =
+            sqlx::query_as("select name, path from projects where id = ?")
+                .bind(&project_id)
+                .fetch_optional(call.app.db.read())
+                .await?;
+        let (project_name, project_path) =
+            project_meta.unwrap_or_else(|| (project_id.clone(), None));
+        let target_cwd = match prepared_resume
+            .as_ref()
+            .and_then(|prepared| prepared.cwd().map(str::to_owned))
+        {
+            Some(cwd) => Some(cwd),
+            None => match worktree_id.as_deref() {
+                Some(wt_id) => {
+                    sqlx::query_scalar("select worktree_path from worktrees where id = ?")
+                        .bind(wt_id)
+                        .fetch_optional(call.app.db.read())
+                        .await?
+                        .or(project_path)
+                }
+                None => project_path,
+            },
+        };
+        let label = args
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or_else(|| prepared_resume.as_ref().and_then(|p| p.name()));
+        let action = match (resuming, label) {
+            (true, Some(name)) => format!("Resume agent in {project_name}: {name}"),
+            (true, None) => format!("Resume agent in {project_name}"),
+            (false, Some(name)) => format!("Start agent in {project_name}: {name}"),
+            (false, None) => format!("Start agent in {project_name}"),
+        };
+        let raw_brief = [
+            Some(args.agent_instructions.as_str()),
+            args.prompt.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        let resolved_agent = args
+            .agent
+            .or_else(|| prepared_resume.as_ref().and_then(|p| p.harness()));
+        let mut detail_parts = vec![format!("Project: {project_name}")];
+        if let Some(agent) = resolved_agent {
+            detail_parts.push(format!("Harness: {}", agent.as_str()));
+        }
+        if let Some(preset) = trimmed(&args.preset) {
+            detail_parts.push(format!("Preset: {preset}"));
+        }
+        if let Some(conv_id) = args.conversation_id.as_deref() {
+            detail_parts.push(format!("Conversation: {conv_id}"));
+        }
+        if args.detached {
+            detail_parts.push("Detached: true".to_owned());
+        }
+        let detail = detail_parts.join(" · ");
+        let resources = vec![project_id.clone()];
+        let ask = ActionAsk {
+            tool_name: "spawn_agent",
+            tool_kind: "spawn_agent",
+            action: &action,
+            once_label: if resuming {
+                "Resume agent"
+            } else {
+                "Start agent"
+            },
+            destructive: false,
+            detail: Some(&detail),
+            command: (!raw_brief.is_empty()).then_some(raw_brief.as_str()),
+            cwd: target_cwd.as_deref(),
+            resources: &resources,
+            args: json!({
+                "project_id": project_id,
+                "project_name": project_name,
+                "agent": resolved_agent.map(|h| h.as_str()),
+                "preset": trimmed(&args.preset),
+                "model": trimmed(&args.model),
+                "reasoning": trimmed(&args.reasoning),
+                "service_tier": trimmed(&args.service_tier),
+                "worktree_id": worktree_id,
+                "cwd": target_cwd,
+                "conversation_id": args.conversation_id,
+                "detached": args.detached,
+                "name": label,
+                "agent_instructions": args.agent_instructions,
+                "prompt": args.prompt,
+            }),
+        };
+        call.app
+            .approvals
+            .ask_action(&call.app, process_id, &ask)
+            .await
+            .map_err(AppError::refused)?;
+    }
+    if let Some(prepared) = prepared_resume {
+        let resumed = crate::agents::resume::launch_prepared(&call.app, prepared).await?;
         let mut info = json!({
             "process_id": resumed.process_id,
             "name": resumed.name,
@@ -166,10 +286,6 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
         }
         return Ok(info);
     }
-    let worktree_id = match args.worktree_id.as_deref().filter(|id| !id.is_empty()) {
-        Some(worktree_id) => Some(caller.worktree_for(&call.app.db, worktree_id).await?),
-        None => None,
-    };
     let launched = start::start(
         &call.app,
         Request {

@@ -373,6 +373,29 @@ impl Bots {
                         return;
                     }
                     task_app.bots.voice.phase_changed.notify_waiters();
+                    let was_active: bool = sqlx::query_scalar(
+                        "select activity not in ('idle', 'error') from processes where id = ?",
+                    )
+                    .bind(&session.process_id)
+                    .fetch_optional(task_app.db.read())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                    if was_active {
+                        task_app
+                            .bots
+                            .defer_clear_external_context(&session.process_id);
+                    } else {
+                        task_app
+                            .bots
+                            .clear_external_context(
+                                &task_app.db,
+                                Some(&bot_id),
+                                &session.process_id,
+                            )
+                            .await;
+                    }
                     task_app
                         .bots
                         .start_voice_message(&task_app, &bot_id, &session.session_id, &call_id)

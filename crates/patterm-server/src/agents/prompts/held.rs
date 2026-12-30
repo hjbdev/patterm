@@ -24,13 +24,6 @@ impl Agents {
         let turn_kind = turn_kind.unwrap_or("turn");
         let mut payload = resolved.clone();
         payload.message_id = None;
-        let hash = if let Some(held_text) = payload.held_text.take() {
-            payload.text = held_text;
-            payload.auto_mcp_generation = None;
-            payload.hash()
-        } else {
-            hash.to_owned()
-        };
         let payload = serde_json::to_string(&payload).map_err(AppError::internal)?;
         sqlx::query(
             "insert into integrated_held_prompts (process_id, message_id, payload, payload_hash, turn_kind, created_at)
@@ -39,7 +32,7 @@ impl Agents {
         .bind(process_id)
         .bind(message_id)
         .bind(payload)
-        .bind(&hash)
+        .bind(hash)
         .bind(turn_kind)
         .bind(now_iso())
         .execute(app.db.write())
@@ -117,7 +110,7 @@ impl Agents {
             let sent = accepted(&row.message_id);
             let refused;
             let outcome = match &result {
-                Ok(()) => Settled::Accepted(&sent),
+                Ok(_) => Settled::Accepted(&sent),
                 Err(Failed::Uncertain(error)) => Settled::Unconfirmed(error),
                 Err(Failed::Busy(_)) => Settled::Held(row.error.as_deref()),
                 Err(Failed::Rejected(error)) => {
@@ -128,8 +121,8 @@ impl Agents {
             };
             settle_held(&app.db, process_id, &row.message_id, outcome).await?;
             match result {
-                Ok(()) => {
-                    self.admitted(app, process_id, &resolved).await;
+                Ok(was_active) => {
+                    self.admitted(app, process_id, &resolved, was_active).await;
                     if row.turn_kind == "send" {
                         self.queue_changed(app, process_id).await;
                     }

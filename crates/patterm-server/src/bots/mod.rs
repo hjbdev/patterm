@@ -1228,6 +1228,9 @@ async fn adopt_previous(
     if replies > 0 {
         crate::notifications::counts_changed(app).await;
     }
+    app.bots
+        .carry_external_context_for_session(&app.db, bot_id, session_id, process_id)
+        .await;
     if !previous.is_empty() {
         app.timers
             .transfer_owner(app, &previous, process_id, session_id)
