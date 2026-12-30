@@ -286,6 +286,23 @@ impl AutoPermissions {
             }
             if let Some(preset) = patch.preset {
                 next.preset = preset;
+                if patch.custom_thresholds.is_none() {
+                    next.custom_thresholds = None;
+                }
+            }
+            if let Some(custom_thresholds) = patch.custom_thresholds {
+                if let Some(thresholds) = custom_thresholds {
+                    if !thresholds.is_valid() {
+                        return Err(AppError::http(
+                            StatusCode::BAD_REQUEST,
+                            "Auto mode thresholds must be between 0 and 100",
+                        ));
+                    }
+                    next.custom_thresholds =
+                        (thresholds != next.preset.thresholds()).then_some(thresholds);
+                } else {
+                    next.custom_thresholds = None;
+                }
             }
             if let Some(harnesses) = patch.harnesses {
                 next.harnesses = harnesses;
@@ -366,6 +383,22 @@ impl AutoPermissions {
         }
         if let Some(preset) = patch.preset {
             cfg.preset = preset;
+            if patch.custom_thresholds.is_none() {
+                cfg.custom_thresholds = None;
+            }
+        }
+        if let Some(custom_thresholds) = patch.custom_thresholds {
+            if let Some(thresholds) = custom_thresholds {
+                if !thresholds.is_valid() {
+                    return Err(AppError::http(
+                        StatusCode::BAD_REQUEST,
+                        "Auto mode thresholds must be between 0 and 100",
+                    ));
+                }
+                cfg.custom_thresholds = Some(thresholds);
+            } else {
+                cfg.custom_thresholds = None;
+            }
         }
         if let Some(reuse) = patch.reuse_opencode_zen_key {
             cfg.reuse_opencode_zen_key = reuse;
@@ -381,7 +414,13 @@ impl AutoPermissions {
         };
         Ok(self
             .classifier
-            .test_connection(&app.http, &endpoint, &api_key, &cfg.model, cfg.preset)
+            .test_connection(
+                &app.http,
+                &endpoint,
+                &api_key,
+                &cfg.model,
+                cfg.effective_thresholds(),
+            )
             .await)
     }
 
@@ -1706,5 +1745,128 @@ mod tests {
             assert_eq!(entry.pending_desired, None);
             assert_eq!(entry.sync_status, SyncStatus::RestartRequired);
         }
+    }
+
+    #[tokio::test]
+    async fn custom_thresholds_persist_validate_and_reset_on_preset_change() {
+        use patterm_protocol::auto_permissions::AutoPermissionPreset;
+
+        let (_dir, app) = test_app().await;
+
+        // Invalid threshold (>100) is rejected.
+        let mut invalid = AutoPermissionPreset::Balanced.thresholds();
+        invalid.min_risk_low = 101;
+        let err = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    custom_thresholds: Some(Some(invalid)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("threshold > 100 must be rejected");
+        assert!(err.to_string().contains("0 and 100"));
+
+        // Valid custom thresholds persist and override the preset.
+        let mut custom = AutoPermissionPreset::Balanced.thresholds();
+        custom.min_risk_low = 40;
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    custom_thresholds: Some(Some(custom)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("save custom thresholds");
+        assert_eq!(view.settings.custom_thresholds, Some(custom));
+        assert_eq!(view.settings.effective_thresholds(), custom);
+
+        // Switching preset clears custom_thresholds unless explicitly supplied.
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    preset: Some(AutoPermissionPreset::Permissive),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("switch to permissive");
+        assert_eq!(view.settings.preset, AutoPermissionPreset::Permissive);
+        assert_eq!(view.settings.custom_thresholds, None);
+        assert_eq!(
+            view.settings.effective_thresholds(),
+            AutoPermissionPreset::Permissive.thresholds()
+        );
+
+        // Setting custom_thresholds equal to the active preset normalizes back to None.
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    custom_thresholds: Some(Some(AutoPermissionPreset::Permissive.thresholds())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("normalize matching thresholds");
+        assert_eq!(view.settings.custom_thresholds, None);
+    }
+
+    #[tokio::test]
+    async fn action_summary_deduplicates_identical_action_and_command() {
+        let (_dir, app) = test_app().await;
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::Shadow),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("enable shadow");
+        let cmd = "git push origin main";
+        let mut snap = empty_snapshot(vec![perm("req_dup", cmd, Some("execute"), Some(cmd))]);
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "proc_dup",
+            "sess_dup",
+            "agy",
+            "agent",
+            "/tmp",
+            "demo",
+            &[],
+            &view.settings,
+            &mut snap,
+        );
+        let mut page = AutoPermissionDecisionsPage::default();
+        for _ in 0..30 {
+            page = app
+                .auto_permissions
+                .decisions(
+                    &app.db,
+                    &AutoPermissionDecisionsQuery {
+                        process_id: Some("proc_dup".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("decisions");
+            if !page.items.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].action_summary, cmd);
     }
 }

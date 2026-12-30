@@ -222,7 +222,7 @@ impl SettingsSection {
             }
             Self::Bots => "assistant voice add bot avatar model digests focus requests discord",
             Self::AutoMode => {
-                "auto mode permission approver classifier jev systemone opencode zen typesafe shadow conservative balanced routines"
+                "auto mode permission approver classifier jev systemone opencode zen typesafe shadow conservative balanced permissive thresholds custom routines"
             }
             Self::AutoSummaries => {
                 "titles summaries summary recap enable provider model reasoning interval summariser"
@@ -1629,6 +1629,12 @@ impl AppState {
         {
             self.settings_ensure_sandboxes();
         }
+        if self.settings.loaded
+            && (self.settings.section == SettingsSection::AutoMode
+                || (searching && SettingsSection::AutoMode.matches(&query)))
+        {
+            self.settings_ensure_auto_mode();
+        }
     }
 
     /// Load host-scoped pages a search result brings on screen, without reloading on every
@@ -1646,6 +1652,9 @@ impl AppState {
         }
         if SettingsSection::Sandboxes.matches(&query) {
             self.settings_ensure_sandboxes();
+        }
+        if SettingsSection::AutoMode.matches(&query) {
+            self.settings_ensure_auto_mode();
         }
     }
 
@@ -1814,6 +1823,8 @@ impl AppState {
             self.settings_ensure_telemetry();
         } else if section == SettingsSection::Sandboxes {
             self.settings_sandboxes_read();
+        } else if section == SettingsSection::AutoMode {
+            self.settings_ensure_auto_mode();
         }
         if section == SettingsSection::Notifications {
             self.ensure_notifications_page_loaded();

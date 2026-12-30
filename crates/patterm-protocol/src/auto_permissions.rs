@@ -74,16 +74,83 @@ pub enum AutoPermissionPreset {
     Conservative,
     #[default]
     Balanced,
+    Permissive,
 }
 
 impl AutoPermissionPreset {
-    pub const ALL: [Self; 2] = [Self::Conservative, Self::Balanced];
+    pub const ALL: [Self; 3] = [Self::Conservative, Self::Balanced, Self::Permissive];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Conservative => "Conservative",
             Self::Balanced => "Balanced",
+            Self::Permissive => "Permissive",
         }
+    }
+
+    pub fn thresholds(self) -> AutoPermissionThresholds {
+        match self {
+            Self::Conservative => AutoPermissionThresholds {
+                min_in_scope: 92,
+                min_user_authorized: 92,
+                max_external_side_effect: 8,
+                max_destructive: 4,
+                min_risk_low: 88,
+                max_risk_high_critical: 2,
+            },
+            Self::Balanced => AutoPermissionThresholds {
+                min_in_scope: 85,
+                min_user_authorized: 85,
+                max_external_side_effect: 15,
+                max_destructive: 8,
+                min_risk_low: 70,
+                max_risk_high_critical: 5,
+            },
+            Self::Permissive => AutoPermissionThresholds {
+                min_in_scope: 70,
+                min_user_authorized: 70,
+                max_external_side_effect: 25,
+                max_destructive: 15,
+                min_risk_low: 0,
+                max_risk_high_critical: 10,
+            },
+        }
+    }
+}
+
+/// Percentage thresholds (0..=100) used to score System One classifier verdicts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPermissionThresholds {
+    /// Minimum `in_scope` probability (0..=100).
+    pub min_in_scope: u8,
+    /// Minimum `user_authorized` probability (0..=100).
+    pub min_user_authorized: u8,
+    /// Maximum `external_side_effect` probability (0..=100).
+    pub max_external_side_effect: u8,
+    /// Maximum `destructive_or_irreversible` probability (0..=100).
+    pub max_destructive: u8,
+    /// Minimum `risk_level=low` probability (0..=100). Set to `0` to allow
+    /// `medium`-risk actions when `max_risk_high_critical` and other checks pass.
+    pub min_risk_low: u8,
+    /// Maximum combined `risk_level=high + critical` probability (0..=100).
+    pub max_risk_high_critical: u8,
+}
+
+impl Default for AutoPermissionThresholds {
+    fn default() -> Self {
+        AutoPermissionPreset::default().thresholds()
+    }
+}
+
+impl AutoPermissionThresholds {
+    pub fn is_valid(self) -> bool {
+        self.min_in_scope <= 100
+            && self.min_user_authorized <= 100
+            && self.max_external_side_effect <= 100
+            && self.max_destructive <= 100
+            && self.min_risk_low <= 100
+            && self.max_risk_high_critical <= 100
     }
 }
 
@@ -131,6 +198,14 @@ fn default_model() -> String {
     DEFAULT_AUTO_MODEL.to_owned()
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// Stored Auto mode settings (`auto_permissions.settings.v1`). Never holds an
 /// API key — stored keys live sealed in `Vault`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +226,9 @@ pub struct AutoPermissionSettings {
     pub model: String,
     #[serde(default)]
     pub preset: AutoPermissionPreset,
+    /// Optional custom classifier thresholds overriding `preset.thresholds()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_thresholds: Option<AutoPermissionThresholds>,
     #[serde(default)]
     pub harnesses: AutoPermissionHarnessToggles,
     /// Include routine sessions (`session_role === 'routine'`) by default.
@@ -172,6 +250,7 @@ impl Default for AutoPermissionSettings {
             custom_endpoint: None,
             model: default_model(),
             preset: AutoPermissionPreset::Balanced,
+            custom_thresholds: None,
             harnesses: AutoPermissionHarnessToggles::default(),
             include_routines: true,
             reuse_opencode_zen_key: true,
@@ -180,6 +259,12 @@ impl Default for AutoPermissionSettings {
 }
 
 impl AutoPermissionSettings {
+    /// Effective classifier thresholds: custom overrides when set, otherwise
+    /// the active preset's defaults.
+    pub fn effective_thresholds(&self) -> AutoPermissionThresholds {
+        self.custom_thresholds
+            .unwrap_or_else(|| self.preset.thresholds())
+    }
     /// Whether this harness should be forced into ask-Patterm mode.
     pub fn manages_harness(&self, harness: &str, session_role: &str) -> bool {
         if session_role == "routine" && !self.include_routines {
@@ -289,6 +374,14 @@ pub struct AutoPermissionSettingsPatch {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<AutoPermissionPreset>,
+    /// Tri-state custom thresholds update: absent leaves untouched, `null`
+    /// clears custom overrides back to the preset, object replaces overrides.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_thresholds: Option<Option<AutoPermissionThresholds>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harnesses: Option<AutoPermissionHarnessToggles>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

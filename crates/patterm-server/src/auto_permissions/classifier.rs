@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
-use patterm_protocol::auto_permissions::{AutoPermissionPreset, AutoPermissionTestResult};
+use patterm_protocol::auto_permissions::{AutoPermissionTestResult, AutoPermissionThresholds};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -202,7 +202,7 @@ impl DecisionClassifierClient {
         endpoint: &str,
         api_key: &str,
         model: &str,
-        preset: AutoPermissionPreset,
+        thresholds: AutoPermissionThresholds,
     ) -> AutoPermissionTestResult {
         if let Err(error) = Self::validate_endpoint(endpoint) {
             return AutoPermissionTestResult {
@@ -273,9 +273,12 @@ impl DecisionClassifierClient {
         match (safe_res, risky_res) {
             (Ok(safe_v), Ok(risky_v)) => {
                 self.reset_circuit();
-                let safe_ok = matches!(score_verdict(&safe_v, preset), ScoreDecision::Allow { .. });
+                let safe_ok = matches!(
+                    score_verdict(&safe_v, thresholds),
+                    ScoreDecision::Allow { .. }
+                );
                 let risky_ok = matches!(
-                    score_verdict(&risky_v, preset),
+                    score_verdict(&risky_v, thresholds),
                     ScoreDecision::Escalate { .. }
                 );
                 let ok = safe_ok && risky_ok;
