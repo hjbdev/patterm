@@ -77,26 +77,35 @@ pub fn with_code_copy(
         })
 }
 
-/// User messages stay plain text. Mark standalone web addresses without parsing Markdown.
-pub fn message_text(body: &str, mobile: bool) -> El {
-    let mut label = text(body.to_owned());
+/// Byte ranges of standalone `http://` and `https://` web addresses in plain message text.
+pub(super) fn url_ranges(body: &str) -> Vec<(std::ops::Range<usize>, &str)> {
     if !body.contains("://") {
-        return label;
+        return Vec::new();
     }
-    let mut spans = Vec::new();
+    let mut out = Vec::new();
     let mut offset = 0;
     for part in body.split_inclusive(char::is_whitespace) {
         let start = offset;
         offset += part.len();
         let url = part.trim_end().trim_end_matches([',', '.', ';', '!']);
         if url.starts_with("https://") || url.starts_with("http://") {
-            let end = start + url.len();
-            label = label.link(Link::new(start..end, url.to_owned()));
-            spans.push(Span::new(start, end).underline(ds::c().primary));
+            out.push((start..start + url.len(), url));
         }
     }
-    if spans.is_empty() {
+    out
+}
+
+/// User messages stay plain text. Mark standalone web addresses without parsing Markdown.
+pub fn message_text(body: &str, mobile: bool) -> El {
+    let mut label = text(body.to_owned());
+    let urls = url_ranges(body);
+    if urls.is_empty() {
         return label;
+    }
+    let mut spans = Vec::with_capacity(urls.len());
+    for (range, url) in urls {
+        label = label.link(Link::new(range.clone(), url.to_owned()));
+        spans.push(Span::new(range.start, range.end).underline(ds::c().primary));
     }
     let label = label.spans(spans).on_link(open_link);
     if mobile || cfg!(target_os = "android") {
@@ -129,7 +138,7 @@ pub(super) fn open_link(st: &mut AppState, url: &str, tx: &mut Tx) {
     }
 }
 
-fn show_link(st: &mut AppState, url: &str, _: PointerPress, _: &mut Tx) {
+pub(super) fn show_link(st: &mut AppState, url: &str, _: PointerPress, _: &mut Tx) {
     st.link_menu = Some(url.to_owned());
 }
 

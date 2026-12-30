@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Clicking or tapping a mention chip in a conversation now opens that agent, bot, or running terminal.
 - You can send another message while the agent is receiving the first. Once Patterm confirms a message is queued, it survives a browser refresh and keeps its place.
 
 - Auto mode's Recent decisions log no longer duplicates the command when a harness uses the command itself as the permission action label.
