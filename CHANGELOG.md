@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Auto mode now evaluates verified incoming external MCP requests (starting with Erode `issue.mentioned`) before assistant delivery: `Off` asks for confirmation, `Shadow` asks and logs counterfactual decisions, `On` can start permitted local work automatically when sender identity and the exact unquoted authored request are verified, and unverified or unsupported events remain ordinary untrusted notifications.
 - Auto mode now includes a Permissive threshold preset, per-metric threshold controls (0–100%) in Settings › Agents › Auto mode, and recorded classifier probability breakdowns in the Recent decisions log.
 
 ### Changed

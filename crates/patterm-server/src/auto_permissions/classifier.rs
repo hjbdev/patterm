@@ -140,8 +140,9 @@ impl DecisionClassifierClient {
         }
     }
 
-    /// Evaluates one untrusted state payload against the System One questions
-    /// in a single forward pass. Returns `(verdict, latency_ms)`.
+    /// Evaluates one untrusted state payload against the default System One
+    /// tool-permission questions in a single forward pass. Returns
+    /// `(verdict, latency_ms)`.
     pub async fn evaluate(
         &self,
         http: &OutboundHttp,
@@ -149,6 +150,22 @@ impl DecisionClassifierClient {
         api_key: &str,
         model: &str,
         state: &str,
+    ) -> Result<(SystemOneVerdict, u64), ClassifierError> {
+        self.evaluate_with_questions(http, endpoint, api_key, model, state, systemone_questions())
+            .await
+    }
+
+    /// Evaluates one untrusted state payload against a supplied System One
+    /// questions object (sharing the same `SystemOneVerdict` schema, timeout,
+    /// concurrency cap, and circuit breaker).
+    pub async fn evaluate_with_questions(
+        &self,
+        http: &OutboundHttp,
+        endpoint: &str,
+        api_key: &str,
+        model: &str,
+        state: &str,
+        questions: Value,
     ) -> Result<(SystemOneVerdict, u64), ClassifierError> {
         Self::validate_endpoint(endpoint)?;
         if api_key.trim().is_empty() {
@@ -168,7 +185,14 @@ impl DecisionClassifierClient {
 
         let started = Instant::now();
         let result = self
-            .send_once(http, endpoint.trim(), api_key.trim(), model.trim(), state)
+            .send_once(
+                http,
+                endpoint.trim(),
+                api_key.trim(),
+                model.trim(),
+                state,
+                questions,
+            )
             .await;
         drop(permit);
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -257,6 +281,7 @@ impl DecisionClassifierClient {
                 api_key.trim(),
                 model.trim(),
                 &safe_state,
+                systemone_questions(),
             )
             .await;
         let risky_res = self
@@ -266,6 +291,7 @@ impl DecisionClassifierClient {
                 api_key.trim(),
                 model.trim(),
                 &risky_state,
+                systemone_questions(),
             )
             .await;
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -318,11 +344,12 @@ impl DecisionClassifierClient {
         api_key: &str,
         model: &str,
         state: &str,
+        questions: Value,
     ) -> Result<SystemOneVerdict, ClassifierError> {
         let body = json!({
             "model": model,
             "state": state,
-            "questions": systemone_questions(),
+            "questions": questions,
         });
         let req = http
             .post(endpoint)

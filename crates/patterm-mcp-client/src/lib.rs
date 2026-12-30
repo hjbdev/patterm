@@ -24,7 +24,7 @@ mod wire;
 
 pub use config::{Auth, Delivery, ServerConfig, ServerSource, Transport};
 pub use connect::{CONNECT_TIMEOUT, ConnectOptions, RESPONSE_CAP, connect, probe};
-pub use credentials::{CredentialRecord, CredentialStore, StoreError};
+pub use credentials::{AccountClaims, CredentialRecord, CredentialStore, StoreError};
 pub use error::Error;
 pub use events::{EVENTS_EXTENSION_ID, EventHook, ExternalEvent, ISSUE_MENTIONED_EVENT};
 pub use hub::{

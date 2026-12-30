@@ -14,7 +14,7 @@ use crate::ds::{self, r, ty};
 use crate::state::settings::auto_mode::ThresholdField;
 use crate::state::{AppState, ConnState};
 
-const INTRO: &str = "When enabled, Patterm centrally owns permission approvals across your integrated harnesses and code-mode MCP tools. Harnesses are forced into ask-Patterm mode, deterministic rules block destructive or secret-bearing actions before any network call, and uncertain requests fail closed to your permission card.";
+const INTRO: &str = "When enabled, Patterm centrally owns permission approvals across your integrated harnesses, code-mode MCP tools, and verified incoming MCP requests. Harnesses are forced into ask-Patterm mode, deterministic rules block destructive or secret-bearing actions before any network call, and uncertain or unverified requests fail closed.";
 
 pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     let c = ds::c();

@@ -6,6 +6,7 @@
 
 pub mod broker;
 pub mod classifier;
+pub mod mcp_requests;
 pub mod path_policy;
 pub mod policy;
 
