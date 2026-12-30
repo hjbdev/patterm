@@ -61,6 +61,7 @@ python3 "$rune/../../scripts/check_android_so.py" --so "$tmp/libpatterm_ui.so" \
     --require-symbol Java_dev_patterm_client_ConnectActivity_prewarmRenderer \
     --require-symbol JNI_OnLoad --require-symbol Java_dev_patterm_client_MainActivity_configure \
     --require-symbol Java_dev_patterm_client_MainActivity_setReducedMotion \
+    --require-symbol Java_dev_patterm_client_MainActivity_setHasCamera \
     --require-symbol Java_dev_patterm_client_MainActivity_setBackProgress
 
 # Zip alignment alone cannot make an ELF loadable on a 16 KiB page device.

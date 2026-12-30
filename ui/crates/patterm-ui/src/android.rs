@@ -42,6 +42,22 @@ pub fn reduced_motion() -> bool {
     REDUCED_MOTION.load(Ordering::Relaxed)
 }
 
+static HAS_CAMERA: AtomicBool = AtomicBool::new(false);
+
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_patterm_client_MainActivity_setHasCamera(
+    _env: JNIEnv,
+    _activity: JObject,
+    present: jni::sys::jboolean,
+) {
+    HAS_CAMERA.store(present != 0, Ordering::Relaxed);
+}
+
+pub fn has_camera() -> bool {
+    HAS_CAMERA.load(Ordering::Relaxed)
+}
+
 // Progress is visual only. No navigation or draft mutation until the host commits Back.
 static BACK_PROGRESS: AtomicU32 = AtomicU32::new(0);
 

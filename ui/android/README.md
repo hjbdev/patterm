@@ -8,7 +8,7 @@ This is a development build of the shared Rune client. It connects to an existin
 2. Enter the server's HTTPS origin, for example `https://workstation.example.ts.net`. Leave out any path. A hostname alone implies HTTPS. The server needs a trusted certificate. A raw tailnet IP generally won't match the certificate.
 3. Tap **Connect** and sign in if prompted. The app uses the server's existing HTTP endpoints and secure WebSocket. Use Back from the top level to return to the server chooser. **Forget server and session** removes local sign-in state. It does not revoke a session on the server.
 
-Build 11 requests Internet access and permission to check network status for read-ahead. Voice calls, push notifications and background connectivity are outside this first version. Android can suspend the app or reclaim its process. Run long tasks on the server as usual.
+Build 11 requests Internet access and permission to check network status for read-ahead. The composer’s **+** menu opens the phone’s own camera, photo picker and file picker. They hand over only what you choose, so Patterm asks for no camera or storage permission. Voice calls, push notifications and background connectivity are outside this first version. Android can suspend the app or reclaim its process. Run long tasks on the server as usual.
 
 ## Startup and offline use
 

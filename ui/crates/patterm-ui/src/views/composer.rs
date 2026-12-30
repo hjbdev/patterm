@@ -17,9 +17,10 @@ use rune::{
     Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, SurfaceFit, TextStyle,
     col, el, icon, row, spacer, text,
 };
-use rune_kit::{ComboboxOption, Kit, Placement, PopupItem, TextArea};
+use rune_kit::{ComboboxOption, Kit, Menu, MenuItem, Placement, PopupItem, TextArea};
 use rune_theme_opencode::icons as glyphs;
 
+use crate::attach::AttachSource;
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
@@ -323,17 +324,13 @@ fn composer_card(
         .radius(r::MD)
         .center()
         .fill(Color::TRANSPARENT)
-        .child(icon(&icons::PAPERCLIP, 16.0).color(c.text_muted));
+        .child(icon(&icons::PLUS, 16.0).color(c.text_muted));
     attach = if attach_disabled {
         attach.disabled(true).opacity(0.5)
     } else {
-        attach
-            .hover_fill(c.row_hover)
-            .press_fill(c.row_active)
-            .press_scale(0.95)
-            .on_press(|st: &mut AppState, tx: &mut rune::Tx| st.pick_attachments(tx))
+        attach.hover_fill(c.row_hover).press_fill(c.row_active).press_scale(0.95)
     };
-    toolbar = toolbar.child(attach);
+    toolbar = toolbar.child(attach_menu(s, attach, !attach_disabled, Placement::TopEnd, k, layer));
 
     // Phones keep one row: the pickers move into the agent settings drawer (`max-sm:order-2`).
     if mobile && !s.conversation.selectors().is_empty() {
@@ -471,6 +468,56 @@ fn composer_card(
     }
     card.on_drop_file_handles(|st: &mut AppState, files, _| st.drop_attachments(files))
         .accepts_drag(|st: &AppState, _| st.composer_takes_attachments())
+}
+
+/// A composer's `+` button and the menu it opens: every place this device can attach from.
+pub(super) fn attach_menu(
+    s: &AppState,
+    button: El,
+    enabled: bool,
+    placement: Placement,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let c = ds::c();
+    let open = enabled && s.attach_menu_open;
+    let button = if enabled {
+        button.on_press(|st: &mut AppState| st.attach_menu_open = true)
+    } else {
+        button
+    };
+    let mut menu = Menu::new("attach-menu")
+        .label("Attach")
+        .trigger(button)
+        .open(open)
+        .placement(placement)
+        .gutter(8.0)
+        .padding(8.0)
+        .min_width(208.0)
+        .surface_fill(c.popover)
+        .backdrop_blur(0.0)
+        .on_close(|st: &mut AppState| st.attach_menu_open = false);
+    for source in AttachSource::available() {
+        let (key, label, glyph) = match source {
+            AttachSource::Camera => ("attach-camera", "Camera", &icons::CAMERA),
+            AttachSource::Photos => ("attach-photos", "Photos", &icons::IMAGE),
+            AttachSource::Files => ("attach-files", "Files", &icons::PAPERCLIP),
+        };
+        // The rows' 12px inset, pulled in to match the 6px above and below the circle.
+        let lead = row()
+            .w(sz::BTN_LG)
+            .h(sz::BTN_LG)
+            .ml(-6.0)
+            .mr(4.0)
+            .radius(r::FULL)
+            .center()
+            .fill(c.muted)
+            .child(icon(glyph, 20.0).color(c.primary));
+        menu = menu.item(MenuItem::new(label).key(key).lead(lead).on_select_tx(
+            move |st: &mut AppState, tx: &mut rune::Tx| st.pick_attachments(source, tx),
+        ));
+    }
+    menu.build(if open { ds::kit::attach_menu_kit() } else { k }, layer)
 }
 
 /// `IntegratedComposer.vue:186-200`: the `h-8` ghost `Target` toggle. At rest it is the icon
@@ -1832,8 +1879,7 @@ mod tests {
         state.open_new_conversation();
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
-        rt.click("hero-attach");
-        settle(&mut rt);
+        open_picker(&mut rt, "hero-attach", "attach-photos");
         let blue = [0, 0, 255, 255];
         rt.resolve_file_dialog_handles(Some(vec![
             rune::FileHandle::from_bytes("picked.png", rgba_png(blue)).with_mime("image/png"),
@@ -2108,14 +2154,101 @@ mod tests {
         let _ = std::fs::remove_file(&fixture);
     }
 
+    /// Chooses `place` from a composer's `+` menu, which opens the picker.
+    fn open_picker(rt: &mut Runtime<AppState>, button: &str, place: &str) {
+        rt.click(button);
+        settle(rt);
+        rt.click(place);
+        settle(rt);
+        assert!(!live(rt, place), "choosing closes the menu");
+        assert!(rt.file_dialog().is_some(), "{place} opens the picker");
+    }
+
+    #[test]
+    fn attach_menu_fits_every_composer_and_works_by_keyboard() {
+        type Open = fn(&mut AppState);
+        let composers: [(&str, Open); 3] = [
+            ("conv-attach-btn", |s| {
+                s.tab = Tab::Conversation;
+                s.conversation = ConversationUiState::demo_shell();
+            }),
+            ("hero-attach", |s| s.open_new_conversation()),
+            ("bot-attach-btn", |s| {
+                s.tab = Tab::Bots;
+                s.shell.mobile_section = crate::state::MobileSection::Bots;
+                s.bots.selected_bot_id = Some("assistant".into());
+            }),
+        ];
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            for (button, open) in composers {
+                let mut state = AppState::demo();
+                state.mobile_screen = MobileScreen::Detail;
+                state.drawer_open = false;
+                open(&mut state);
+                let mut rt = Runtime::new(state, crate::views::view, (vw, vh), Env::new(true, 1.0));
+                settle(&mut rt);
+                let at = format!("{button} at {vw}");
+
+                rt.click(button);
+                settle(&mut rt);
+                assert!(!live(&rt, "attach-camera"), "{at}: a desktop has no camera screen");
+                let above = rect(&rt, button)[1];
+                for row in ["attach-photos", "attach-files"] {
+                    let [x, y, w, h] = rect(&rt, row);
+                    assert!(h >= 44.0, "{at}: {row} is {h} high");
+                    assert!(
+                        x >= 0.0 && x + w <= vw && y >= 0.0 && y + h <= above,
+                        "{at}: {row} [{x}, {y}, {w}, {h}] stays on screen, above the button"
+                    );
+                }
+
+                press(&mut rt, Key::Escape);
+                assert!(!rt.state.attach_menu_open, "{at}: Escape closes it");
+                assert!(rt.file_dialog().is_none());
+
+                // Focus went back to the button, so the keyboard can open it again.
+                press(&mut rt, Key::Text(" ".into()));
+                assert!(rt.state.attach_menu_open, "{at}: Space opens it");
+                // The first Down shows the highlight; the second moves it.
+                press(&mut rt, Key::Down);
+                press(&mut rt, Key::Down);
+                press(&mut rt, Key::Enter);
+                let (_, options) = rt.file_dialog().expect("the picker opens");
+                assert_eq!(options.title, "Attach files", "{at}");
+                assert!(options.filters.is_empty(), "{at}: Files takes any file");
+                rt.resolve_file_dialog_handles(None).expect("cancel the picker");
+                settle(&mut rt);
+
+                open_picker(&mut rt, button, "attach-photos");
+                let (_, options) = rt.file_dialog().expect("the picker opens");
+                assert_eq!(options.title, "Attach photos", "{at}");
+                assert!(!options.filters.is_empty(), "{at}: Photos narrows the picker");
+                rt.resolve_file_dialog_handles(None).expect("cancel the picker");
+                settle(&mut rt);
+
+                rt.click(button);
+                settle(&mut rt);
+                rt.pointer_down(vw - 20.0, 120.0);
+                rt.pointer_up(vw - 20.0, 120.0);
+                settle(&mut rt);
+                assert!(!rt.state.attach_menu_open, "{at}: a press outside closes it");
+
+                rt.click(button);
+                settle(&mut rt);
+                rt.update(|s, _| s.open_settings(crate::state::settings::SettingsSection::Hosts));
+                settle(&mut rt);
+                assert!(!rt.state.attach_menu_open, "{at}: leaving the draft closes it");
+            }
+        }
+    }
+
     #[test]
     fn attachment_picker_works_in_thread_hero_and_bots() {
         use rune::FileHandle;
 
-        // Thread composer paperclip.
+        // Thread composer.
         let mut thread = desk();
-        thread.click("conv-attach-btn");
-        settle(&mut thread);
+        open_picker(&mut thread, "conv-attach-btn", "attach-files");
         thread
             .resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
                 "thread.txt",
@@ -2124,20 +2257,18 @@ mod tests {
             .expect("answer thread picker");
         settle(&mut thread);
         assert_eq!(thread.state.composer_files().last().unwrap().name, "thread.txt");
-        thread.click("conv-attach-btn");
-        settle(&mut thread);
+        open_picker(&mut thread, "conv-attach-btn", "attach-files");
         thread.resolve_file_dialog_handles(None).expect("cancel thread picker");
         settle(&mut thread);
         assert_eq!(thread.state.composer_files().len(), 1);
 
-        // New conversation composer paperclip.
+        // New conversation composer.
         let mut state = AppState::demo();
         state.open_new_conversation();
         let mut hero =
             Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut hero);
-        hero.click("hero-attach");
-        settle(&mut hero);
+        open_picker(&mut hero, "hero-attach", "attach-files");
         hero.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
             "hero.txt",
             b"hero".to_vec(),
@@ -2146,15 +2277,14 @@ mod tests {
         settle(&mut hero);
         assert_eq!(hero.state.composer_files().last().unwrap().name, "hero.txt");
 
-        // Bot composer paperclip.
+        // Bot composer.
         let mut bot_state = AppState::demo();
         bot_state.tab = Tab::Bots;
         bot_state.bots.selected_bot_id = Some("assistant".into());
         let mut bot =
             Runtime::new(bot_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut bot);
-        bot.click("bot-attach-btn");
-        settle(&mut bot);
+        open_picker(&mut bot, "bot-attach-btn", "attach-files");
         bot.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
             "bot.txt",
             b"bot".to_vec(),
@@ -2162,8 +2292,7 @@ mod tests {
         .expect("answer bot picker");
         settle(&mut bot);
         assert_eq!(bot.state.composer_files().last().unwrap().name, "bot.txt");
-        bot.click("bot-attach-btn");
-        settle(&mut bot);
+        open_picker(&mut bot, "bot-attach-btn", "attach-files");
         bot.resolve_file_dialog_handles(None).expect("cancel bot picker");
         settle(&mut bot);
         assert_eq!(bot.state.composer_files().len(), 1);

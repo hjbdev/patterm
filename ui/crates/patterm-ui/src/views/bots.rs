@@ -420,7 +420,8 @@ fn chat_pane(
     if !live {
         pane = pane.child(stopped_bar(s, bot));
     }
-    pane.child(feed(s, k, bot, mobile, touch)).child(composer(s, bot, mobile, live))
+    pane.child(feed(s, k, bot, mobile, touch))
+        .child(composer(s, bot, mobile, live, k, layer))
 }
 
 /// `BotPage.vue` header: `pb-3 pt-4`, a `max-w-[50rem] gap-3 px-4` row with the 28px avatar,
@@ -1654,7 +1655,14 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
 
 /// `BotChat.vue` composer: `px-3 pb-3 pt-2 sm:px-4`, a 40px round `+`, and the
 /// `rounded-[22px]` pill whose 32px Send and Stop share one slot.
-fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
+fn composer(
+    s: &AppState,
+    bot: &BotItem,
+    mobile: bool,
+    live: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
     let c = ds::c();
     let draft = &s.bots.composer;
     let can_send = live
@@ -1688,11 +1696,10 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
         .opacity(if can_attach { 1.0 } else { 0.5 })
         .child(icon(&icons::PLUS, 20.0).color(c.text_muted));
 
-    if can_attach {
-        attach = attach.on_press(|st: &mut AppState, tx: &mut rune::Tx| st.pick_attachments(tx));
-    } else {
+    if !can_attach {
         attach = attach.disabled(true);
     }
+    let attach = super::composer::attach_menu(s, attach, can_attach, Placement::TopStart, k, layer);
     let action = if stop {
         row()
             .key("bot-stop-btn")

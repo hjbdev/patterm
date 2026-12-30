@@ -217,6 +217,8 @@ pub struct AppState {
     /// Bumped by every composer, project, thread or tab change so a picker opened for an older
     /// draft cannot attach files or show errors after the user returns to the same draft.
     pub(super) attachment_picker_epoch: u64,
+    /// The composer's `+` menu.
+    pub attach_menu_open: bool,
     /// Fences attachment upload replies to the route/target that sent them.
     pub(crate) upload_seq: u64,
     pub server_url: String,
@@ -453,6 +455,7 @@ impl AppState {
             link_menu: None,
             sheet_bottom: Default::default(),
             attachment_picker_epoch: 0,
+            attach_menu_open: false,
             upload_seq: 0,
             server_url: default_server_url(),
             conn: ConnState::Connecting,
@@ -788,6 +791,7 @@ impl AppState {
             link_menu: None,
             sheet_bottom: Default::default(),
             attachment_picker_epoch: 0,
+            attach_menu_open: false,
             upload_seq: 0,
             server_url: default_server_url(),
             conn: ConnState::Demo,
