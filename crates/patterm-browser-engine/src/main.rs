@@ -794,7 +794,7 @@ fn main() {
         let bundle_root = contents_dir
             .and_then(|c| c.parent())
             .filter(|p| p.is_dir())
-            .and_then(|p| p.canonicalize().ok().or(Some(p)))
+            .and_then(|p| p.canonicalize().ok().or(Some(p.to_path_buf())))
             .map(|p| CefString::from(p.to_string_lossy().as_ref()))
             .unwrap_or_default();
         (
