@@ -4092,7 +4092,8 @@ async fn subagent_inherits_orchestrator_user_context_and_parent_can_approve_non_
         action: "Bash".into(),
         tool_kind: Some("execute".into()),
         command: Some("git push origin patterm/ship-504".into()),
-        once: Some(true),
+        // Real Codex/Claude projections leave `once` unset (`None`).
+        once: None,
         always: Some(true),
         ..Default::default()
     };
@@ -4188,9 +4189,51 @@ async fn subagent_inherits_orchestrator_user_context_and_parent_can_approve_non_
     assert_eq!(state["recent_dialogue"][0]["source"], json!("parent_task"));
     assert_eq!(state["recent_dialogue"][1]["source"], json!("parent_agent"));
 
-    // 2. Parent jurisdiction: when offered to the parent, the parent sees
-    // `parent_can_approve: true` + the command and can approve `once` on a
-    // Codex child's `git push` via `parent_request_reply`.
+    // 2. Parent jurisdiction under Auto mode On: when the broker escalates a
+    // Codex child's `git push` (adding `auto_reason` and hiding native Always)
+    // and passes that broker-annotated card to `ParentRequests::observe`, the
+    // parent sees `parent_can_approve: true` + the command and can settle `once`
+    // against the raw snapshot without a stale-offer mismatch.
+    app.parent_requests
+        .clear(&app, "process_sub")
+        .await
+        .expect("clear prior shadow offer");
+    script.log.lock().expect("log").clear();
+    let mode_approve = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let approve_flag = Arc::clone(&mode_approve);
+    let _fake_escalate = app.http.fake(move |_| {
+        crate::outbound_http::OutboundHttp::response()
+            .status(200)
+            .body(auto_verdict_json(
+                approve_flag.load(std::sync::atomic::Ordering::SeqCst),
+            ))
+    });
+    app.auto_permissions
+        .update(
+            &app,
+            AutoPermissionSettingsPatch {
+                mode: Some(AutoPermissionMode::On),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("enable on");
+    let mut on_snap = sub_snap.clone();
+    app.agents
+        .apply_auto_broker(&app, "process_sub", "session_sub", &mut on_snap)
+        .await;
+    let esc_row = wait_for_decision(&app, "perm_sub_push").await;
+    assert_eq!(esc_row.decision, "escalated");
+
+    // Re-apply broker once settled to obtain the broker-annotated permission card.
+    let mut escalated_snap = sub_snap.clone();
+    app.agents
+        .apply_auto_broker(&app, "process_sub", "session_sub", &mut escalated_snap)
+        .await;
+    assert_eq!(escalated_snap.permissions.len(), 1);
+    assert!(escalated_snap.permissions[0].auto_reason.is_some());
+    assert_eq!(escalated_snap.permissions[0].always, Some(false));
+
     script
         .replies
         .lock()
@@ -4200,10 +4243,12 @@ async fn subagent_inherits_orchestrator_user_context_and_parent_can_approve_non_
         .observe(
             &app,
             "process_sub",
-            vec![crate::agents::requests::Native::Permission(push_perm)],
+            vec![crate::agents::requests::Native::Permission(
+                escalated_snap.permissions[0].clone(),
+            )],
         )
         .await
-        .expect("observe subagent permission");
+        .expect("observe broker-escalated subagent permission");
 
     let offer_prompt = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -4224,6 +4269,7 @@ async fn subagent_inherits_orchestrator_user_context_and_parent_can_approve_non_
     .expect("parent received permission review offer");
     assert!(offer_prompt.contains("\"parent_can_approve\":true"));
     assert!(offer_prompt.contains("git push origin patterm/ship-504"));
+    assert!(offer_prompt.contains("\"auto_reason\""));
 
     let offer_id = offer_prompt
         .split("offer_id \"")
@@ -4250,6 +4296,6 @@ async fn subagent_inherits_orchestrator_user_context_and_parent_can_approve_non_
             orch_call,
         )
         .await
-        .expect("parent should be able to approve child git push once");
+        .expect("parent should be able to approve broker-escalated child git push once");
     assert!(reply_raw.get().contains("\"resolved\""), "{reply_raw}");
 }

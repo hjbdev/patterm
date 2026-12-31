@@ -1188,7 +1188,7 @@ async fn resolve_orchestrator_context(
         if orchestrator_turns.is_empty()
             && let Some(messages) = app.agents.peek_messages(app, &pid).await
         {
-            let turns = extract_orchestrator_user_context(&messages);
+            let turns = extract_orchestrator_user_context(&messages, next_parent.as_deref());
             if !turns.is_empty() {
                 orchestrator_turns = turns;
             }

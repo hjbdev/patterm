@@ -291,7 +291,7 @@ impl ParentRequests {
             .filter(|(key, request)| {
                 !native
                     .iter()
-                    .any(|(id, item)| id == *key && *item == request.native)
+                    .any(|(id, item)| id == *key && same_native_request(item, &request.native))
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -434,7 +434,7 @@ impl ParentRequests {
         }
         let pending = native_requests(&current)
             .into_iter()
-            .find(|item| item.key() == key && item == native)
+            .find(|item| item.key() == key && same_native_request(item, native))
             .ok_or_else(stale)?;
         let direct = match reply {
             ParentReply::Escalate => {
@@ -541,9 +541,9 @@ impl ParentRequests {
                 .as_ref()
                 .is_some_and(|now| now.parent_process_id.is_some());
             if with_parent
-                && !tracked
-                    .as_ref()
-                    .is_some_and(|tracked| tracked.escalated && tracked.native == pending)
+                && !tracked.as_ref().is_some_and(|tracked| {
+                    tracked.escalated && same_native_request(&tracked.native, &pending)
+                })
             {
                 return Err(conflict(
                     "This request is with the agent's parent, which answers it with parent_request_reply",
@@ -1442,16 +1442,41 @@ fn question_row(id: &str, title: Option<&str>, questions: Option<&QuestionReques
     Value::Object(row)
 }
 
+/// Compares two native requests for identity while ignoring Auto mode's
+/// display-only annotations (`auto_reason`, `always`, `always_label`) so a
+/// parent reply settles against the underlying raw harness snapshot.
+fn same_native_request(a: &Native, b: &Native) -> bool {
+    match (a, b) {
+        (Native::Permission(a), Native::Permission(b)) => {
+            a.id == b.id
+                && a.action == b.action
+                && a.tool_kind == b.tool_kind
+                && a.resources == b.resources
+                && a.once == b.once
+                && a.once_label == b.once_label
+                && a.reject_label == b.reject_label
+                && a.detail == b.detail
+                && a.command == b.command
+                && a.cwd == b.cwd
+                && a.patch == b.patch
+                && a.plan == b.plan
+                && a.feedback == b.feedback
+        }
+        _ => a == b,
+    }
+}
+
 /// Whether a parent agent has one-time (`once`) approval jurisdiction over its
 /// child's permission across any harness. Excludes non-delegatable interactive
-/// flows (plans, automations, secret tools) and any parent acting in untrusted
+/// flows (plans, automations, secret tools), requests that explicitly omit a
+/// one-time option (`once == Some(false)`), and any parent acting in untrusted
 /// external context.
 fn parent_can_approve(
     permission: &Permission,
     mcp: Option<&crate::auto_permissions::policy::McpPermissionInfo>,
     parent_untrusted: bool,
 ) -> bool {
-    if parent_untrusted || permission.once != Some(true) {
+    if parent_untrusted || permission.once == Some(false) {
         return false;
     }
     crate::auto_permissions::policy::is_non_delegatable_permission(permission, mcp).is_none()
@@ -1499,14 +1524,20 @@ mod tests {
 
     #[test]
     fn parent_has_jurisdiction_across_harnesses_except_non_delegatable_and_untrusted() {
-        let push = Permission {
+        // Native Claude/Codex/OpenCode projections omit `once` (`None`) while supporting `Once`.
+        let push_native_none = Permission {
             id: "req_push".into(),
             action: "Bash".into(),
             tool_kind: Some("execute".into()),
             command: Some("git push origin patterm/feature".into()),
-            once: Some(true),
+            once: None,
             always: Some(true),
             ..Permission::default()
+        };
+        assert!(parent_can_approve(&push_native_none, None, false));
+        let push = Permission {
+            once: Some(true),
+            ..push_native_none.clone()
         };
         assert!(parent_can_approve(&push, None, false));
         assert!(
@@ -1519,6 +1550,16 @@ mod tests {
             ..push.clone()
         };
         assert!(!parent_can_approve(&no_once, None, false));
+
+        // Broker-annotated permission matches raw permission in `same_native_request`.
+        let mut annotated = push_native_none.clone();
+        annotated.auto_reason = Some("Needs confirmation (40%, min 85%)".into());
+        annotated.always = Some(false);
+        annotated.always_label = None;
+        assert!(same_native_request(
+            &Native::Permission(push_native_none),
+            &Native::Permission(annotated)
+        ));
 
         for non_delegatable in [
             Permission {

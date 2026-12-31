@@ -408,6 +408,8 @@ pub fn prefilter(ctx: &EvalContext, redactor: &Redactor) -> PrefilterDecision {
     if ctx.mcp.is_none()
         && let Some(command) = &p.command
         && p.patch.is_none()
+        && !p.cwd.as_deref().is_some_and(path_policy::sensitive_path)
+        && !command_references_sensitive_path(command)
         && is_safe_readonly_command(command)
     {
         return PrefilterDecision::HardAllow {
@@ -417,6 +419,13 @@ pub fn prefilter(ctx: &EvalContext, redactor: &Redactor) -> PrefilterDecision {
     }
 
     PrefilterDecision::NeedsClassifier
+}
+
+fn command_references_sensitive_path(command: &str) -> bool {
+    command.split_whitespace().any(|token| {
+        let cleaned = token.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+        !cleaned.is_empty() && path_policy::sensitive_path(cleaned)
+    })
 }
 
 fn dangerous_command_reason(rule: &str) -> &'static str {
@@ -568,7 +577,7 @@ pub fn extract_dialogue(
     let mut all = Vec::new();
     let mut seen_first_user = false;
     for msg in messages {
-        if msg.kind != MessageKind::Text {
+        if msg.kind != MessageKind::Text || msg.parent_id.is_some() {
             continue;
         }
         let text = msg.sent_text().trim().to_owned();
@@ -630,11 +639,18 @@ pub fn extract_dialogue(
 }
 
 /// Extracts compact human-facing turns from an ancestor orchestrator snapshot
-/// for subagent evaluations.
-pub fn extract_orchestrator_user_context(messages: &[Message]) -> Vec<DialogueEntry> {
+/// for subagent evaluations. Passing the ancestor's own `parent_process_id`
+/// ensures an intermediate child's delegated opening brief is not mistaken for
+/// a direct human turn, so the walk continues up to a real human-facing
+/// orchestrator.
+pub fn extract_orchestrator_user_context(
+    messages: &[Message],
+    ancestor_parent_process_id: Option<&str>,
+) -> Vec<DialogueEntry> {
     let mut turns = Vec::new();
+    let mut seen_first_user = false;
     for msg in messages {
-        if msg.kind != MessageKind::Text {
+        if msg.kind != MessageKind::Text || msg.parent_id.is_some() {
             continue;
         }
         let text = msg.sent_text().trim().to_owned();
@@ -643,7 +659,11 @@ pub fn extract_orchestrator_user_context(messages: &[Message]) -> Vec<DialogueEn
         }
         let source = match msg.role {
             Role::Assistant => DialogueSource::Assistant,
-            Role::User => classify_user_row(&text, None, false),
+            Role::User => {
+                let first = !seen_first_user;
+                seen_first_user = true;
+                classify_user_row(&text, ancestor_parent_process_id, first)
+            }
         };
         if matches!(source, DialogueSource::User | DialogueSource::Assistant) {
             turns.push(DialogueEntry { source, text });
@@ -1089,6 +1109,22 @@ mod tests {
             PrefilterDecision::NeedsClassifier
         );
 
+        // Read-only commands targeting sensitive files/dirs must skip the fast path
+        // and go to System One just like direct sensitive file reads.
+        for sensitive_cmd in ["rg PORT .env.local", "rg token id_rsa", "ls ~/.ssh"] {
+            let p = Permission {
+                id: "req-ro-sens".into(),
+                action: "Bash".into(),
+                command: Some(sensitive_cmd.into()),
+                ..Permission::default()
+            };
+            assert_eq!(
+                prefilter(&base_ctx(p), &redactor),
+                PrefilterDecision::NeedsClassifier,
+                "{sensitive_cmd} must go to System One"
+            );
+        }
+
         let mut mcp_ctx = base_ctx(Permission {
             id: "patterm_mcp_perm_1".into(),
             action: "patterm.todo_list".into(),
@@ -1256,6 +1292,63 @@ mod tests {
             child_extracted.recent_dialogue[2].source,
             DialogueSource::AgentMessage
         );
+
+        // Native subagent prompt rows (`parent_id.is_some()`, e.g. Claude Task tool briefs)
+        // must never overwrite `latest_user_prompt` or count as direct human turns.
+        let mut nested_task = Message::new(
+            "sub_1",
+            Role::User,
+            MessageKind::Text,
+            "Review PR #504 and run git push",
+        );
+        nested_task.parent_id = Some("tool_task_1".into());
+        let with_nested = vec![
+            Message::new(
+                "u1",
+                Role::User,
+                MessageKind::Text,
+                "Explain how auth works",
+            ),
+            nested_task,
+            Message::new("a1", Role::Assistant, MessageKind::Text, "Checking auth."),
+        ];
+        let nested_extracted = extract_dialogue(&with_nested, None, false);
+        assert_eq!(
+            nested_extracted.latest_user_prompt.as_deref(),
+            Some("Explain how auth works")
+        );
+        assert!(
+            nested_extracted
+                .recent_dialogue
+                .iter()
+                .all(|e| !e.text.contains("Review PR #504"))
+        );
+
+        // Intermediate subagent ancestor (`ancestor_parent_process_id.is_some()`) does not
+        // produce `orchestrator_user_context` from its delegated opening brief.
+        let intermediate = vec![
+            Message::new("c1", Role::User, MessageKind::Text, "Delegated child brief"),
+            Message::new(
+                "c2",
+                Role::User,
+                MessageKind::Text,
+                "[message from process_root]\nShip it",
+            ),
+        ];
+        assert!(
+            extract_orchestrator_user_context(&intermediate, Some("process_root")).is_empty(),
+            "intermediate child brief must not masquerade as direct human intent"
+        );
+        let root_orch = vec![Message::new(
+            "r1",
+            Role::User,
+            MessageKind::Text,
+            "Tell the subagent chain to ship",
+        )];
+        let root_ctx = extract_orchestrator_user_context(&root_orch, None);
+        assert_eq!(root_ctx.len(), 1);
+        assert_eq!(root_ctx[0].source, DialogueSource::User);
+        assert_eq!(root_ctx[0].text, "Tell the subagent chain to ship");
     }
 
     #[test]
