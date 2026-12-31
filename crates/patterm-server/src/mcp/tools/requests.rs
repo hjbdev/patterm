@@ -23,7 +23,7 @@ pub fn register(registry: &mut Registry) {
             "Answer a subagent's question or permission request that Patterm offered you. Escalating passes it to the next parent or the user.",
         )
         .usage(&[
-            "Use the offer_id from the Patterm message. For a question, answer from task context or escalate. For a permission, approve clearly authorised Antigravity workspace file reads once, reject inappropriate requests, or escalate.",
+            "Use the offer_id from the Patterm message. For a question, answer from task context or escalate. For a permission, approve actions authorised by the task with \"once\" when parent_can_approve is true, reject inappropriate requests, or escalate.",
         ])
         .changes(&[])
         .handle(parent_request_reply);

@@ -4308,12 +4308,7 @@ mod verification {
                 "settings-auto-mode-preset",
                 "settings-auto-mode-toggle-thresholds",
                 "settings-auto-mode-thresholds-panel",
-                "settings-auto-mode-threshold-min-in-scope",
-                "settings-auto-mode-threshold-min-user-authorized",
-                "settings-auto-mode-threshold-max-external",
-                "settings-auto-mode-threshold-max-destructive",
-                "settings-auto-mode-threshold-min-risk-low",
-                "settings-auto-mode-threshold-max-risk-high-critical",
+                "settings-auto-mode-threshold-min-confidence",
                 "auto-dec-auto_demo_1",
             ] {
                 let rect =
@@ -4333,14 +4328,14 @@ mod verification {
             );
             assert_eq!(rt.state.settings.auto_mode.view.settings.custom_thresholds, None);
             assert_eq!(
-                rt.state.settings.auto_mode.view.settings.effective_thresholds().min_risk_low,
-                0
+                rt.state.settings.auto_mode.view.settings.effective_thresholds().min_confidence,
+                70
             );
 
             rt.update(|st, _| {
                 st.settings_auto_mode_step_threshold(
-                    crate::state::settings::auto_mode::ThresholdField::MinRiskLow,
-                    25,
+                    crate::state::settings::auto_mode::ThresholdField::MinConfidence,
+                    10,
                 );
             });
             settle(&mut rt);
@@ -4373,7 +4368,7 @@ mod verification {
         assert!(!s.settings.auto_mode.loaded);
 
         // Before settings arrive, edits must be ignored so defaults are never persisted.
-        s.settings_auto_mode_step_threshold(ThresholdField::MinRiskLow, 5);
+        s.settings_auto_mode_step_threshold(ThresholdField::MinConfidence, 5);
         assert_eq!(s.settings.auto_mode.view.settings.custom_thresholds, None);
 
         // Deliver saved Conservative settings.
@@ -4403,7 +4398,7 @@ mod verification {
         assert!(s.settings.auto_mode.decisions_loading);
         assert!(!s.settings.auto_mode.loaded);
 
-        s.settings_auto_mode_step_threshold(ThresholdField::MinRiskLow, 5);
+        s.settings_auto_mode_step_threshold(ThresholdField::MinConfidence, 5);
         assert_eq!(s.settings.auto_mode.view.settings.custom_thresholds, None);
 
         // Reopen another section first, then select Auto mode via the rail: must trigger load.

@@ -1187,6 +1187,62 @@ impl Agents {
         self.resync(app, process_id).await;
     }
 
+    /// Returns the transcript messages of a running or hibernated agent without
+    /// waking it or updating idle-touch timers.
+    pub(crate) async fn peek_messages(
+        &self,
+        app: &App,
+        process_id: &str,
+    ) -> Option<Vec<patterm_protocol::conversation::Message>> {
+        if let Some(hibernated) = self.hibernated_snapshot(process_id) {
+            return Some(hibernated.snapshot.messages);
+        }
+        let session_id = self.live(process_id).ok()?;
+        app.harnesses
+            .snapshot(&session_id)
+            .await
+            .ok()
+            .map(|sub| sub.snapshot.messages)
+    }
+
+    /// Returns whether `process_id` or any ancestor along `parent_process_id`
+    /// is currently acting on untrusted external MCP event context.
+    pub(crate) async fn has_external_context_chain(&self, app: &App, process_id: &str) -> bool {
+        let mut current = Some(process_id.to_owned());
+        let mut visited = HashSet::new();
+        for _ in 0..8 {
+            let Some(pid) = current.take() else {
+                break;
+            };
+            if !visited.insert(pid.clone()) {
+                break;
+            }
+            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "select s.bot_id, p.parent_process_id
+                 from processes p
+                 left join sessions s on s.process_id = p.id
+                 where p.id = ?
+                 order by s.started_at desc
+                 limit 1",
+            )
+            .bind(&pid)
+            .fetch_optional(app.db.read())
+            .await
+            .ok()
+            .flatten();
+            let (bot_id, parent_pid) = row.unwrap_or_default();
+            if app
+                .bots
+                .has_external_context(&app.db, bot_id.as_deref(), &pid)
+                .await
+            {
+                return true;
+            }
+            current = parent_pid;
+        }
+        false
+    }
+
     /// Runs the central Auto mode permission broker over `snapshot`.
     pub(crate) async fn apply_auto_broker(
         &self,
@@ -1202,13 +1258,13 @@ impl Agents {
         struct SessionMeta {
             harness: String,
             session_role: String,
-            bot_id: Option<String>,
+            parent_process_id: Option<String>,
             placement: String,
             cwd: Option<String>,
             project_name: Option<String>,
         }
         let meta = sqlx::query_as::<_, SessionMeta>(
-            "select s.harness, s.session_role, s.bot_id, s.placement, coalesce(s.cwd, p.cwd) as cwd, pr.name as project_name
+            "select s.harness, s.session_role, p.parent_process_id, s.placement, coalesce(s.cwd, p.cwd) as cwd, pr.name as project_name
              from sessions s
              left join processes p on p.id = s.process_id
              left join projects pr on pr.id = s.project_id
@@ -1225,10 +1281,7 @@ impl Agents {
         if meta.placement == "sandbox" {
             return;
         }
-        let untrusted_external_context = app
-            .bots
-            .has_external_context(&app.db, meta.bot_id.as_deref(), process_id)
-            .await;
+        let untrusted_external_context = self.has_external_context_chain(app, process_id).await;
         let worktrees: Vec<String> = sqlx::query_scalar(
             "select w.path from session_worktrees sw
              join worktrees w on w.id = sw.worktree_id
@@ -1247,6 +1300,7 @@ impl Agents {
             meta.cwd.as_deref().unwrap_or_default(),
             meta.project_name.as_deref().unwrap_or_default(),
             &worktrees,
+            meta.parent_process_id.as_deref(),
             untrusted_external_context,
             &settings,
             snapshot,

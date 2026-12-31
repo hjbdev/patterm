@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Simplified Patterm Auto mode so System One judges actions directly against conversation intent and safety using a single `approve` confidence threshold (replacing command/category hard-blocks and the six-metric threshold matrix on normal sessions), while keeping plans, automations, secret-bearing payloads, and untrusted external MCP context locked down.
+- Auto mode now sends System One a bounded multi-turn dialogue window with explicit source labels (`user`, `parent_task`, `parent_agent`, `agent_message`, `agent_report`, `timer`, `routine`, `system`, `assistant`) and attaches the nearest human-facing ancestor orchestrator's recent user context for subagents.
+
+### Fixed
+
+- Parent agents now have one-time (`once`) approval jurisdiction over their children's permissions across Claude, Codex, OpenCode, and Antigravity (excluding plans, automations, secret tools, and parents acting in untrusted external context) and receive redacted `command`, `detail`, `patch`, and `auto_reason` fields in subagent permission review offers instead of forcing every non-read permission to bubble up to the user.
+
 ## [0.10.0-beta.3] - 2026-12-31
 
 ### Added

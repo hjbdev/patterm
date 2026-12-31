@@ -12,17 +12,16 @@ use patterm_protocol::auto_permissions::{
     AutoPermissionDecisionRow, AutoPermissionDecisionsPage, AutoPermissionDecisionsQuery,
     AutoPermissionMode, AutoPermissionSettings, AutoPermissionStats,
 };
-use patterm_protocol::conversation::{
-    AutoApprovedEntry, DeliveryStatus, Message, MessageKind, Role, Snapshot,
-};
+use patterm_protocol::conversation::{AutoApprovedEntry, DeliveryStatus, Snapshot};
 use patterm_protocol::harness_host::PermissionReply;
 use sha2::{Digest as _, Sha256};
 use tokio::task::AbortHandle;
 
 use super::classifier::DecisionClassifierClient;
 use super::policy::{
-    EvalContext, PrefilterDecision, ScoreDecision, build_classifier_state, fingerprint_sha256,
-    prefilter, score_verdict,
+    DialogueEntry, EvalContext, PrefilterDecision, ScoreDecision, build_classifier_state,
+    extract_dialogue, extract_orchestrator_user_context, fingerprint_sha256, prefilter,
+    score_verdict,
 };
 use crate::app::App;
 use crate::database::Database;
@@ -174,6 +173,7 @@ impl PermissionBroker {
         cwd: &str,
         project_name: &str,
         worktrees: &[String],
+        parent_process_id: Option<&str>,
         untrusted_external_context: bool,
         settings: &AutoPermissionSettings,
         snapshot: &mut Snapshot,
@@ -199,8 +199,8 @@ impl PermissionBroker {
             return;
         }
 
-        let raw_latest_user_prompt = latest_message_text(&snapshot.messages, Role::User);
-        let recent_assistant_intent = latest_message_text(&snapshot.messages, Role::Assistant);
+        let trusted_dialogue = extract_dialogue(&snapshot.messages, parent_process_id, false);
+        let untrusted_dialogue = extract_dialogue(&snapshot.messages, parent_process_id, true);
         let turn_boundary = snapshot.last_turn_boundary_at.clone().unwrap_or_default();
 
         let mut visible = Vec::with_capacity(snapshot.permissions.len());
@@ -213,19 +213,24 @@ impl PermissionBroker {
                 .flatten();
             let perm_untrusted = untrusted_external_context
                 || mcp.as_ref().is_some_and(|m| m.untrusted_external_context);
+            let dialogue = if perm_untrusted {
+                &untrusted_dialogue
+            } else {
+                &trusted_dialogue
+            };
             let ctx = EvalContext {
                 harness: harness.to_owned(),
                 session_role: session_role.to_owned(),
                 project_name: project_name.to_owned(),
                 cwd: cwd.to_owned(),
                 worktrees: worktrees.to_vec(),
+                parent_process_id: parent_process_id.map(str::to_owned),
                 untrusted_external_context: perm_untrusted,
-                latest_user_prompt: if perm_untrusted {
-                    None
-                } else {
-                    raw_latest_user_prompt.clone()
-                },
-                recent_assistant_intent: recent_assistant_intent.clone(),
+                original_user_request: dialogue.original_user_request.clone(),
+                latest_user_prompt: dialogue.latest_user_prompt.clone(),
+                recent_assistant_intent: dialogue.recent_assistant_intent.clone(),
+                recent_dialogue: dialogue.recent_dialogue.clone(),
+                orchestrator_user_context: Vec::new(),
                 permission: perm.clone(),
                 mcp,
             };
@@ -532,7 +537,7 @@ impl PermissionBroker {
         generation: u64,
         session_id: String,
         cache_key: String,
-        ctx: EvalContext,
+        mut ctx: EvalContext,
         settings: AutoPermissionSettings,
     ) {
         let is_on = settings.mode == AutoPermissionMode::On;
@@ -553,6 +558,44 @@ impl PermissionBroker {
             .await;
             return;
         };
+
+        // For subagents, attach the nearest human-facing ancestor orchestrator's
+        // recent user turns and inherit untrusted external context if any
+        // ancestor is currently acting on an external MCP event.
+        if !ctx.untrusted_external_context
+            && let Some(parent_pid) = ctx.parent_process_id.as_deref()
+        {
+            let (ancestor_untrusted, orchestrator_turns) =
+                resolve_orchestrator_context(&app, parent_pid).await;
+            if ancestor_untrusted {
+                ctx.untrusted_external_context = true;
+                ctx.original_user_request = None;
+                ctx.latest_user_prompt = None;
+                ctx.recent_dialogue.clear();
+                ctx.orchestrator_user_context.clear();
+                if let PrefilterDecision::HardEscalate { rule, reason } = prefilter(&ctx, &redactor)
+                {
+                    Self::settle_escalated(
+                        &app,
+                        &key,
+                        generation,
+                        &session_id,
+                        &ctx,
+                        settings.mode,
+                        format!("rule:{rule}"),
+                        reason,
+                        Some(0),
+                        None,
+                        Some(&redactor),
+                    )
+                    .await;
+                    return;
+                }
+            } else {
+                ctx.orchestrator_user_context = orchestrator_turns;
+            }
+        }
+
         let state_payload = match build_classifier_state(&ctx, &redactor) {
             Ok(payload) => payload,
             Err(rule) => {
@@ -1104,12 +1147,55 @@ fn session_cache_key(session_id: &str, turn_boundary: &str, fingerprint: &str) -
     hex::encode(hasher.finalize())
 }
 
-fn latest_message_text(messages: &[Message], role: Role) -> Option<String> {
-    messages
-        .iter()
-        .rev()
-        .find(|m| m.role == role && m.kind == MessageKind::Text && !m.text.trim().is_empty())
-        .map(|m| m.sent_text().trim().to_owned())
+/// Walks up `parent_process_id` (bounded, cycle-safe) to inherit any ancestor
+/// untrusted external context and extract the nearest human-facing ancestor's
+/// recent user turns for subagent Auto mode evaluations.
+async fn resolve_orchestrator_context(
+    app: &App,
+    start_parent_pid: &str,
+) -> (bool, Vec<DialogueEntry>) {
+    let mut current = Some(start_parent_pid.to_owned());
+    let mut visited = HashSet::new();
+    let mut orchestrator_turns = Vec::new();
+    for _ in 0..6 {
+        let Some(pid) = current.take() else {
+            break;
+        };
+        if !visited.insert(pid.clone()) {
+            break;
+        }
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "select s.bot_id, p.parent_process_id
+             from processes p
+             left join sessions s on s.process_id = p.id
+             where p.id = ?
+             order by s.started_at desc
+             limit 1",
+        )
+        .bind(&pid)
+        .fetch_optional(app.db.read())
+        .await
+        .ok()
+        .flatten();
+        let (bot_id, next_parent) = row.unwrap_or((None, None));
+        if app
+            .bots
+            .has_external_context(&app.db, bot_id.as_deref(), &pid)
+            .await
+        {
+            return (true, Vec::new());
+        }
+        if orchestrator_turns.is_empty()
+            && let Some(messages) = app.agents.peek_messages(app, &pid).await
+        {
+            let turns = extract_orchestrator_user_context(&messages);
+            if !turns.is_empty() {
+                orchestrator_turns = turns;
+            }
+        }
+        current = next_parent;
+    }
+    (false, orchestrator_turns)
 }
 
 fn action_summary(ctx: &EvalContext, redactor: &Redactor) -> String {
@@ -1119,7 +1205,7 @@ fn action_summary(ctx: &EvalContext, redactor: &Redactor) -> String {
 /// Loads current vault secret values (plus any stored Auto mode classifier API
 /// key) into a fresh [`Redactor`] and refreshes the broker's cached redactor.
 /// Returns `Err(())` if vault secrets cannot be loaded so callers fail closed.
-async fn fresh_redactor(app: &App) -> Result<Redactor, ()> {
+pub(crate) async fn fresh_redactor(app: &App) -> Result<Redactor, ()> {
     let mut known = app.secrets.known_values(&app.db).await.map_err(|_| ())?;
     if let Ok(Some(api_key)) = app.auto_permissions.read_stored_key(&app.db).await {
         known.push(api_key);
