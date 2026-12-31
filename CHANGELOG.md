@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0-beta.3] - 2026-12-31
+
 ### Added
 
-- Support for the official MCP Apps extension (`io.modelcontextprotocol/ui`, `2026-01-26`) folded into Figures alongside native Rune figures (`figure_render`): Patterm advertises `text/html;profile=mcp-app`, hides `app`-only tools from models, captures `ui://` app snapshots with per-app HTTP CSP and opaque-origin sandboxing, proxies pinned `tools/call` and `resources/read` requests under owner tool permissions, renders inline/fullscreen sandboxed apps in browser Rune (`<iframe>`), desktop Rune via a lazy out-of-process CEF OSR sidecar (`patterm-browser-engine`), and Android via hardened inline `WebView` overlays, with a standalone `/mcp-apps/{sha256}` fallback.
+- Support for the official MCP Apps extension (`io.modelcontextprotocol/ui`, `2026-01-26`) folded into Figures: Patterm advertises `text/html;profile=mcp-app`, hides `app`-only tools from models, captures `ui://` app snapshots with per-app HTTP CSP and opaque-origin sandboxing, proxies pinned `tools/call` and `resources/read` requests under owner tool permissions, and serves standalone `/mcp-apps/{sha256}` views.
+- Restored sandboxed HTML figures (`html_render`, `html_preview`, and versioned HTML templates via `template_list`, `template_get`, and `template_publish`) with `patterm.answer` replies, stored images and videos, and standalone `/figures/{sha256}` views.
+- Inline sandboxed rendering for HTML figures and MCP Apps across Rune clients: Web (`<iframe>`), Desktop via a lazy out-of-process CEF 158 off-screen rendering sidecar (`patterm-browser-engine`, bundled in Linux, macOS, and Windows releases), and Android via hardened inline `WebView` overlays with main-frame `WebMessagePort`.
 - External MCP events remain untrusted context; when the assistant proposes concrete actions (`spawn_agent`, `spawn_process`, `send_message`) from external event context, Patterm gates those actions through the existing permission and Auto mode pipeline (`Off` asks, `Shadow` asks and audits, `On` can approve permitted low-risk local work and escalates everything else) without provider-specific identity or text-parsing logic.
 - Auto mode now includes a Permissive threshold preset, per-metric threshold controls (0–100%) in Settings › Agents › Auto mode, and recorded classifier probability breakdowns in the Recent decisions log.
 
@@ -22,11 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Clicking or tapping a mention chip in a conversation now opens that agent, bot, or running terminal.
 - You can send another message while the agent is receiving the first. Once Patterm confirms a message is queued, it survives a browser refresh and keeps its place.
-
 - Auto mode's Recent decisions log no longer duplicates the command when a harness uses the command itself as the permission action label.
 
 ### Removed
 
+- Retired Rune native PsychoScript figures (`figure_render`, `figure_template_*`, and the `rune-psychoscript` client VM) in favour of unified sandboxed HTML figures and MCP Apps. Historical `figure_render` cards in existing transcripts show a muted retirement note.
 - Mac releases now require Apple silicon. Existing Intel Mac downloads remain available from earlier releases.
 
 ## [0.10.0-beta.2] - 2026-12-30

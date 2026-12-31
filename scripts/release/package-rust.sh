@@ -2,13 +2,13 @@
 # Stages a Linux release tarball for the Rust server, host and MCP helper, the
 # native Rune desktop app and its web build. It packages existing
 # artefacts only: it never downloads, builds, signs, uploads or installs anything.
-# Usage: package-rust.sh --version VERSION --arch x64|arm64 --repo OWNER/NAME --out DIR [--root DIR] [--commit SHA]
+# Usage: package-rust.sh --version VERSION --arch x64|arm64 --repo OWNER/NAME --out DIR [--root DIR] [--commit SHA] [--with-browser-engine]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="" ARCH="" REPO="" OUT="" COMMIT="${PATTERM_COMMIT:-}"
+VERSION="" ARCH="" REPO="" OUT="" COMMIT="${PATTERM_COMMIT:-}" WITH_BROWSER_ENGINE=false
 usage() {
-  printf 'Usage: package-rust.sh --version VERSION --arch x64|arm64 --repo OWNER/NAME --out DIR [--root DIR] [--commit SHA]\n' >&2
+  printf 'Usage: package-rust.sh --version VERSION --arch x64|arm64 --repo OWNER/NAME --out DIR [--root DIR] [--commit SHA] [--with-browser-engine]\n' >&2
 }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
@@ -20,6 +20,7 @@ while (( $# )); do
     --out) OUT="${2:-}"; shift 2 ;;
     --root) ROOT="${2:-}"; shift 2 ;;
     --commit) COMMIT="${2:-}"; shift 2 ;;
+    --with-browser-engine) WITH_BROWSER_ENGINE=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 1 ;;
   esac
@@ -55,6 +56,18 @@ for file in dist/renderer/index.html dist/renderer/app_bg.wasm LICENSE THIRD_PAR
   scripts/release/install-rust.sh scripts/release/patterm-rust.sh; do
   [[ -f "$ROOT/$file" ]] || fail "missing $file; build the web client and keep the release files first"
 done
+
+BROWSER_ENGINE_BUNDLE="$ROOT/crates/patterm-browser-engine/target/bundle"
+INCLUDE_BROWSER_ENGINE=false
+if [[ -d "$BROWSER_ENGINE_BUNDLE" && -f "$BROWSER_ENGINE_BUNDLE/patterm-browser-engine" ]]; then
+  INCLUDE_BROWSER_ENGINE=true
+elif $WITH_BROWSER_ENGINE; then
+  fail "missing crates/patterm-browser-engine/target/bundle/patterm-browser-engine; run scripts/build-browser-engine.sh first"
+fi
+if $INCLUDE_BROWSER_ENGINE; then
+  [[ -x "$BROWSER_ENGINE_BUNDLE/patterm-browser-engine" ]] || fail "crates/patterm-browser-engine/target/bundle/patterm-browser-engine is not executable"
+  [[ -f "$BROWSER_ENGINE_BUNDLE/libcef.so" ]] || fail "missing crates/patterm-browser-engine/target/bundle/libcef.so"
+fi
 
 # The renderer must be self-contained: never archive a linked tree that
 # could point at another checkout. Members are checked after staging.
@@ -105,6 +118,11 @@ special="$(find "$STAGE/dist/renderer" ! -type f ! -type d -print -quit)"
 for name in "${BINARIES[@]}"; do
   install -m 0755 "$ROOT/$(built "$name")" "$STAGE/target/release/$name"
 done
+if $INCLUDE_BROWSER_ENGINE; then
+  mkdir -p "$STAGE/target/release/browser-engine"
+  cp -a "$BROWSER_ENGINE_BUNDLE/." "$STAGE/target/release/browser-engine/"
+  chmod 0755 "$STAGE/target/release/browser-engine/patterm-browser-engine"
+fi
 install -m 0644 "$ROOT/LICENSE" "$STAGE/LICENSE"
 install -m 0644 "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/THIRD_PARTY_NOTICES.md"
 # The installed copy carries the key and installer later updates trust.
@@ -136,6 +154,17 @@ for name in "${BINARIES[@]}"; do
     *) fail "staged target/release/$name is ${actual:-not an ELF executable}, not the requested $ARCH Linux binary" ;;
   esac
 done
+if $INCLUDE_BROWSER_ENGINE; then
+  for rel in browser-engine/patterm-browser-engine browser-engine/libcef.so; do
+    header="$(LC_ALL=C readelf -h "$STAGE/target/release/$rel" 2>/dev/null || true)"
+    actual="$(printf '%s\n' "$header" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p' | head -n 1)"
+    case "$ARCH:$actual" in
+      x64:*X86-64*) ;;
+      arm64:*AArch64*) ;;
+      *) fail "staged target/release/$rel is ${actual:-not an ELF binary}, not the requested $ARCH Linux binary" ;;
+    esac
+  done
+fi
 
 # Shiki's GPL-3.0 grammars and theme must stay out of releases, including
 # formatted JSON and not just the minified form.

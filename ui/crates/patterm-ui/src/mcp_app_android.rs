@@ -9,6 +9,8 @@
 //!
 //! On non-Android targets every function is a no-op.
 
+use std::collections::HashMap;
+
 /// One Android inline MCP App slot snapshot synced over JNI.
 #[derive(Clone, Debug)]
 pub struct AndroidAppSlot {
@@ -19,6 +21,8 @@ pub struct AndroidAppSlot {
     pub title: String,
     pub rect: [f32; 4],
     pub fullscreen: bool,
+    pub answers: HashMap<String, String>,
+    pub can_answer: bool,
 }
 
 /// Reverse JNI events emitted from `McpAppOverlay.kt` back into `AppState`.
@@ -66,6 +70,8 @@ mod imp {
         title: &'a str,
         rect: [f32; 4],
         fullscreen: bool,
+        answers: &'a std::collections::HashMap<String, String>,
+        can_answer: bool,
     }
 
     #[derive(Default)]
@@ -106,6 +112,8 @@ mod imp {
                     title: &slot.title,
                     rect: slot.rect,
                     fullscreen: slot.fullscreen,
+                    answers: &slot.answers,
+                    can_answer: slot.can_answer,
                 })
                 .collect(),
         };

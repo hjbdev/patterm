@@ -528,7 +528,6 @@ pub(crate) fn phone_tabs_shown(s: &AppState) -> bool {
         s.tab,
         Tab::Terminal
             | Tab::Diff
-            | Tab::Figure
             | Tab::Settings
             | Tab::Usage
             | Tab::Sandboxes

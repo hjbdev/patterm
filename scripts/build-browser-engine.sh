@@ -11,11 +11,16 @@ ENGINE_DIR="$ROOT/crates/patterm-browser-engine"
 PROFILE="${PROFILE:-release}"
 UNAME="$(uname -s)"
 
+BUILD_TOOL="cargo"
+if [[ -z "${PATTERM_USE_CARGO:-}" ]] && command -v mbx >/dev/null 2>&1; then
+  BUILD_TOOL="mbx"
+fi
+
 if [[ "$PROFILE" == "release" ]]; then
-  mbx build --manifest-path "$ENGINE_DIR/Cargo.toml" --release
+  "$BUILD_TOOL" build --locked --manifest-path "$ENGINE_DIR/Cargo.toml" --release
   TARGET_PROFILE_DIR="$ENGINE_DIR/target/release"
 else
-  mbx build --manifest-path "$ENGINE_DIR/Cargo.toml"
+  "$BUILD_TOOL" build --locked --manifest-path "$ENGINE_DIR/Cargo.toml"
   TARGET_PROFILE_DIR="$ENGINE_DIR/target/debug"
 fi
 
@@ -43,8 +48,11 @@ resolve_cef_dir() {
     fi
   fi
   # Select only the extracted CEF archive directory under cef-dll-sys's OUT_DIR,
-  # never Cargo/mbx's outer `build/` directory (which holds other crate dirs).
-  find -L "$TARGET_PROFILE_DIR/build" -maxdepth 4 -type d -path "*/cef-dll-sys/*/out/cef_*" 2>/dev/null | head -n 1 || true
+  # supporting both Cargo (`build/cef-dll-sys-<hash>/out/cef_*`) and mbx
+  # (`build/cef-dll-sys/<hash>/out/cef_*`), and never the outer `build/` dir.
+  find -L "$TARGET_PROFILE_DIR/build" -maxdepth 4 -type d \
+    \( -path "*/cef-dll-sys/*/out/cef_*" -o -path "*/cef-dll-sys-*/out/cef_*" \) \
+    2>/dev/null | head -n 1 || true
 }
 
 CEF_DIR="$(resolve_cef_dir)"
@@ -69,8 +77,11 @@ if [[ "$UNAME" == "Darwin" ]]; then
   fi
   HELPER_NAME="patterm-browser-engine Helper"
   HELPER_BUNDLE="$BUNDLE/Contents/Frameworks/${HELPER_NAME}.app"
-  mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Frameworks" "$HELPER_BUNDLE/Contents/MacOS"
+  mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Frameworks" "$BUNDLE/Contents/Resources" "$HELPER_BUNDLE/Contents/MacOS"
   cp -a "$FRAMEWORK_SRC" "$BUNDLE/Contents/Frameworks/"
+  if [[ -f "$CEF_DIR/CREDITS.html" ]]; then
+    cp -f "$CEF_DIR/CREDITS.html" "$BUNDLE/Contents/Resources/CREDITS.html"
+  fi
   cp -f "$BIN" "$BUNDLE/Contents/MacOS/$BIN_NAME"
   cp -f "$BIN" "$HELPER_BUNDLE/Contents/MacOS/$HELPER_NAME"
   cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
@@ -113,22 +124,38 @@ PLIST
 else
   mkdir -p "$BUNDLE"
   # Copy only CEF runtime files and resource directories (explicitly excluding
-  # any non-runtime build directories).
+  # headers, CMake files, static `.lib` archives, and non-runtime build dirs).
+  shopt -s nullglob
   for item in \
-    libcef.so libcef.dll chrome_elf.dll d3dcompiler_47.dll dxcompiler.dll dxil.dll \
-    libEGL.so libEGL.dll libGLESv2.so libGLESv2.dll \
-    libvk_swiftshader.so vk_swiftshader.dll libvulkan.so.1 vulkan-1.dll \
-    chrome_100_percent.pak chrome_200_percent.pak resources.pak \
-    icudtl.dat v8_context_snapshot.bin snapshot_blob.bin vk_swiftshader_icd.json \
-    chrome-sandbox locales swiftshader; do
-    if [[ -e "$CEF_DIR/$item" ]]; then
-      cp -a "$CEF_DIR/$item" "$BUNDLE/"
+    "$CEF_DIR"/*.so "$CEF_DIR"/*.so.* "$CEF_DIR"/*.dll \
+    "$CEF_DIR"/*.pak "$CEF_DIR"/*.dat "$CEF_DIR"/*.bin \
+    "$CEF_DIR"/vk_swiftshader_icd.json "$CEF_DIR"/chrome-sandbox \
+    "$CEF_DIR"/CREDITS.html \
+    "$CEF_DIR"/locales "$CEF_DIR"/swiftshader; do
+    if [[ -e "$item" ]]; then
+      cp -a "$item" "$BUNDLE/"
     fi
   done
+  shopt -u nullglob
+  if [[ ! -f "$BUNDLE/libcef.so" && ! -f "$BUNDLE/libcef.dll" ]]; then
+    echo "error: CEF runtime library (libcef.so / libcef.dll) missing in $CEF_DIR" >&2
+    exit 1
+  fi
   if [[ -d "$BUNDLE/$BIN_NAME" ]]; then
     echo "error: destination $BUNDLE/$BIN_NAME is a directory" >&2
     exit 1
   fi
   cp -f "$BIN" "$BUNDLE/$BIN_NAME"
+  chmod +x "$BUNDLE/$BIN_NAME"
+  if [[ "$UNAME" == "Linux" && "$PROFILE" == "release" ]] && command -v strip >/dev/null 2>&1; then
+    # Spotify's Linux CEF minimal archive ships `libcef.so` (~1.4 GiB) unstripped
+    # with DWARF debug_info; stripping debug sections preserves `.dynsym` and
+    # trims ~1 GiB from each Linux release bundle.
+    strip --strip-debug "$BUNDLE/libcef.so"
+    if [[ -f "$BUNDLE/libvk_swiftshader.so" ]]; then
+      strip --strip-debug "$BUNDLE/libvk_swiftshader.so"
+    fi
+    strip --strip-debug "$BUNDLE/$BIN_NAME"
+  fi
   echo "Built patterm-browser-engine bundle ($PROFILE) at $BUNDLE/$BIN_NAME"
 fi

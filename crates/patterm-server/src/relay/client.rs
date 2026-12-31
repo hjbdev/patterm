@@ -168,27 +168,33 @@ fn client_timeout(method: &str, path: &str) -> std::time::Duration {
     }
 }
 
-/// MCP App routes carry opaque snapshots, tool arguments, and resource URIs:
-/// route strictly by the explicit `host` parameter / path segment and never
-/// rewrite IDs inside request or response JSON.
+/// HTML figure and MCP App routes carry opaque snapshots, template data, tool
+/// arguments, and resource URIs: route strictly by the explicit `host`
+/// parameter / path segment and never rewrite IDs inside request or response JSON.
 fn is_mcp_app_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/mcp-apps/{sha256}"
+        "/api/figures/{sha256}"
+            | "/api/figures/{sha256}/document"
+            | "/api/figure-templates/page"
+            | "/api/figure-templates/example"
+            | "/api/settings/figure-templates"
+            | "/api/mcp-apps/{sha256}"
             | "/api/mcp-apps/{sha256}/tools/call"
             | "/api/mcp-apps/{sha256}/resources/read"
     )
 }
 
 fn client_reply(view: &View, path: &str, reply: Value) -> Value {
-    // Native pages, MCP App snapshots/bridge replies, and their examples
-    // contain arbitrary, schema-validated JSON. Even fields named project_id or
-    // sha256 belong to the figure or MCP payload.
+    // HTML figure pages, MCP App snapshots/bridge replies, and template
+    // examples contain arbitrary, schema-validated JSON. Even fields named
+    // project_id or sha256 belong to the figure or MCP payload.
     match path {
-        "/api/native-figures/{sha256}"
-        | "/api/native-figure-templates/page"
-        | "/api/native-figure-templates/example"
-        | "/api/settings/native-figure-templates"
+        "/api/figures/{sha256}"
+        | "/api/figures/{sha256}/document"
+        | "/api/figure-templates/page"
+        | "/api/figure-templates/example"
+        | "/api/settings/figure-templates"
         | "/api/mcp-apps/{sha256}"
         | "/api/mcp-apps/{sha256}/tools/call"
         | "/api/mcp-apps/{sha256}/resources/read" => reply,
@@ -1497,7 +1503,7 @@ mod tests {
     }
 
     #[test]
-    fn native_figure_data_is_opaque_to_record_qualification() {
+    fn html_figure_data_is_opaque_to_record_qualification() {
         let view = View {
             peer: "peer".into(),
             me: "here".into(),
@@ -1507,8 +1513,9 @@ mod tests {
             "project_id": "project_remote", "session_id": "session_1"
         }});
         for path in [
-            "/api/native-figures/{sha256}",
-            "/api/native-figure-templates/example",
+            "/api/figures/{sha256}",
+            "/api/figures/{sha256}/document",
+            "/api/figure-templates/example",
         ] {
             assert_eq!(client_reply(&view, path, page.clone()), page);
         }

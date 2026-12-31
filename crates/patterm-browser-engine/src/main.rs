@@ -83,6 +83,7 @@ struct ViewConfig {
     browser: Mutex<Option<Browser>>,
     closing_since: Mutex<Option<Instant>>,
     teardown_done: Mutex<bool>,
+    figure_state: Mutex<Option<(HashMap<String, String>, bool)>>,
     rgba_scratch: Mutex<Vec<u8>>,
     sink: EventSink,
 }
@@ -113,6 +114,7 @@ impl ViewConfig {
             browser: Mutex::new(None),
             closing_since: Mutex::new(None),
             teardown_done: Mutex::new(false),
+            figure_state: Mutex::new(None),
             rgba_scratch: Mutex::new(Vec::new()),
             sink,
         }
@@ -140,6 +142,7 @@ impl ViewConfig {
         parsed
             .path()
             .strip_prefix("/mcp-apps/")
+            .or_else(|| parsed.path().strip_prefix("/figures/"))
             .is_some_and(is_sha256_hex)
     }
 
@@ -150,10 +153,21 @@ impl ViewConfig {
         let Ok(parsed) = Url::parse(raw_url) else {
             return false;
         };
-        parsed
-            .path()
-            .strip_prefix("/mcp-app-frame/")
-            .is_some_and(is_sha256_hex)
+        parsed.path() == "/figure-frame"
+            || parsed
+                .path()
+                .strip_prefix("/mcp-app-frame/")
+                .is_some_and(is_sha256_hex)
+    }
+
+    fn figure_state_script(&self) -> Option<String> {
+        let guard = self.figure_state.lock().unwrap_or_else(|e| e.into_inner());
+        let (answers, can_answer) = guard.as_ref()?;
+        let json = serde_json::to_string(answers).ok()?;
+        let can = if *can_answer { "true" } else { "false" };
+        Some(format!(
+            "window.__pattermNativeSetFigureState && window.__pattermNativeSetFigureState({json}, {can});"
+        ))
     }
 
     fn bridge_script(&self) -> String {
@@ -520,6 +534,10 @@ wrap_load_handler! {
                     let code = CefString::from(self.view.bridge_script().as_str());
                     let script_url = CefString::from(url.as_str());
                     frame.execute_java_script(Some(&code), Some(&script_url), 1);
+                    if let Some(state_js) = self.view.figure_state_script() {
+                        let state_code = CefString::from(state_js.as_str());
+                        frame.execute_java_script(Some(&state_code), Some(&script_url), 1);
+                    }
                 }
             }
         }
@@ -538,6 +556,10 @@ wrap_load_handler! {
                     let code = CefString::from(self.view.bridge_script().as_str());
                     let script_url = CefString::from(url.as_str());
                     frame.execute_java_script(Some(&code), Some(&script_url), 1);
+                    if let Some(state_js) = self.view.figure_state_script() {
+                        let state_code = CefString::from(state_js.as_str());
+                        frame.execute_java_script(Some(&state_code), Some(&script_url), 1);
+                    }
                 }
             }
         }
@@ -1024,6 +1046,22 @@ fn main() {
                         );
                         let code = CefString::from(js.as_str());
                         frame.execute_java_script(Some(&code), None, 1);
+                    }
+                }
+                McpAppEngineCommand::SetFigureState {
+                    slot_key,
+                    answers,
+                    can_answer,
+                } => {
+                    if let Some(view) = views.get(&slot_key) {
+                        *view.figure_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((answers, can_answer));
+                        if let (Some(frame), Some(js)) =
+                            (view.main_frame(), view.figure_state_script())
+                        {
+                            let code = CefString::from(js.as_str());
+                            frame.execute_java_script(Some(&code), None, 1);
+                        }
                     }
                 }
                 McpAppEngineCommand::ResolveMessage {

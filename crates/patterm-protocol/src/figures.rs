@@ -1,5 +1,5 @@
-//! Whether agents may show figures, and the HTML pages and templates earlier
-//! versions stored, which older clients still read.
+//! Whether agents may show figures, HTML figures (`html_render` and saved
+//! HTML templates), and sandboxed MCP Apps.
 
 use std::collections::HashMap;
 
@@ -97,56 +97,36 @@ pub struct TemplateHistory {
     pub versions: Vec<TemplateVersion>,
 }
 
-/// A native Rune (`@rune/ui` PsychoScript) figure page: the agent's own
-/// module source, or a saved native template and the data it draws. Rune
-/// executes only this script format, never agent-authored HTML.
+/// `GET /api/figures/{sha256}/document`: a stored HTML figure assembled with
+/// Patterm's theme, fonts, bootstrap bridge, and inline data-URL images, ready
+/// for the sandboxed `/figure-frame` iframe.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum NativeFigurePage {
-    Script {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        title: String,
-        script: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        height: Option<i64>,
-    },
-    Template {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        title: String,
-        template: String,
-        data: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        height: Option<i64>,
-    },
-}
-
-/// `GET /api/native-figures/{sha256}`: a native figure stored when an agent
-/// rendered it, with the saved template version it drew, if any.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StoredNativeFigure {
-    pub page: NativeFigurePage,
+#[serde(rename_all = "camelCase")]
+pub struct RenderedHtmlFigure {
+    pub sha256: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i64>,
+    /// Fully assembled HTML document (with theme, fonts, bootstrap, and inline images).
+    pub html: String,
+    /// Original author HTML (or template HTML) for the Source inspector.
+    pub source_html: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<FigureTemplateRef>,
+    /// Placeholder -> stored video SHA-256 map for `/api/figure-video/{sha256}`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub videos: HashMap<String, String>,
 }
 
-/// `GET /api/native-figure-templates/page?name=&version=`: the PsychoScript
-/// module of one saved native template version.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NativeTemplatePage {
-    pub script: String,
-    pub sha256: String,
-}
-
-/// `GET /api/native-figure-templates/example?name=&version=`: one saved native
-/// template version's example data with the page that draws it, for the
-/// read-only Settings preview.
+/// `GET /api/figure-templates/example?name=&version=`: one saved HTML template
+/// version's example data with the assembled document, for Settings preview.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NativeTemplateExample {
+#[serde(rename_all = "camelCase")]
+pub struct TemplateExample {
     pub name: String,
     pub version: u32,
-    pub script: String,
+    pub html: String,
+    pub source_html: String,
     pub sha256: String,
     pub data: Value,
 }
@@ -335,6 +315,11 @@ pub enum McpAppEngineCommand {
     SetDisplayMode {
         slot_key: String,
         fullscreen: bool,
+    },
+    SetFigureState {
+        slot_key: String,
+        answers: std::collections::HashMap<String, String>,
+        can_answer: bool,
     },
     ResolveMessage {
         slot_key: String,

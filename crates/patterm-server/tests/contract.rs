@@ -6484,18 +6484,18 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         .await
         .expect("external MCP");
     let figure_tools = [
-        "figure_render",
-        "figure_template_list",
-        "figure_template_get",
-        "figure_template_publish",
+        "html_render",
+        "html_preview",
+        "template_list",
+        "template_get",
+        "template_publish",
     ];
     // Offered to nobody. An agent that still knows one is told what replaced it.
     let retired_tools = [
-        ("html_render", "figure_render"),
-        ("html_preview", "figure_render"),
-        ("template_list", "figure_template_list"),
-        ("template_get", "figure_template_list"),
-        ("template_publish", "figure_template_list"),
+        ("figure_render", "html_render"),
+        ("figure_template_list", "template_list"),
+        ("figure_template_get", "template_list"),
+        ("figure_template_publish", "template_list"),
     ];
 
     for (identity, allowed) in [
@@ -6546,7 +6546,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
                 &json!({
                     "tool": "execute",
                     "identity": identity,
-                    "args": { "code": "return await patterm.html_render({ title: 'Old', html: '<p>x</p>' })" }
+                    "args": { "code": "return await patterm.figure_render({ title: 'Old', script: 'x' })" }
                 }),
             )
             .await;
@@ -6554,14 +6554,14 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             assert!(
                 ran["result"]["error"]["message"]
                     .as_str()
-                    .is_some_and(|error| error.contains("Use figure_render")),
+                    .is_some_and(|error| error.contains("html_render")),
                 "{identity}: {ran}"
             );
         }
 
         let listed = mcp_request(
             &socket,
-            &json!({ "tool": "help", "identity": identity, "args": { "query": "figure_render" } }),
+            &json!({ "tool": "help", "identity": identity, "args": { "query": "html_render" } }),
         )
         .await;
         // A search gives signatures; the bare list doesn't.
@@ -6573,7 +6573,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         );
         let listed = listed["result"].to_string();
         assert_eq!(
-            listed.contains("figure_template_get"),
+            listed.contains("template_get"),
             allowed,
             "{identity} help list: {listed}"
         );
@@ -6594,7 +6594,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
 
         let described = mcp_request(
             &socket,
-            &json!({ "tool": "help", "identity": identity, "args": { "tool": "figure_render" } }),
+            &json!({ "tool": "help", "identity": identity, "args": { "tool": "html_render" } }),
         )
         .await;
         let ran = mcp_request(
@@ -6602,14 +6602,14 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             &json!({
                 "tool": "execute",
                 "identity": identity,
-                "args": { "code": "return await patterm.figure_template_list({})" }
+                "args": { "code": "return await patterm.template_list({})" }
             }),
         )
         .await;
         let called = mcp_request(
             &socket,
             &json!({
-                "tool": "figure_template_get",
+                "tool": "template_get",
                 "identity": identity,
                 "args": { "name": "status-cards/verdict" }
             }),
@@ -6617,7 +6617,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         .await;
         if allowed {
             assert_eq!(
-                described["result"]["name"], "figure_render",
+                described["result"]["name"], "html_render",
                 "{identity}: {described}"
             );
             assert!(
@@ -6630,13 +6630,13 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
                 &json!({
                     "tool": "execute",
                     "identity": identity,
-                    "args": { "code": "await patterm.figure_template_list({}); await patterm.figure_template_list({}); return 1" }
+                    "args": { "code": "await patterm.template_list({}); await patterm.template_list({}); return 1" }
                 }),
             )
             .await;
             assert_eq!(
                 twice["result"]["calls"],
-                json!([{ "server": "patterm", "tool": "figure_template_list", "ok": true }]),
+                json!([{ "server": "patterm", "tool": "template_list", "ok": true }]),
                 "{identity}: {twice}"
             );
             assert!(
@@ -6654,7 +6654,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             assert_eq!(ran["result"]["ok"], false, "{identity}: {ran}");
             assert!(
                 ran["result"]["error"]["message"].as_str().is_some_and(
-                    |error| error.contains("Unknown Patterm tool patterm.figure_template_list")
+                    |error| error.contains("Unknown Patterm tool patterm.template_list")
                 ),
                 "{identity}: {ran}"
             );
@@ -6676,17 +6676,17 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
     }
 }
 
-/// Native figures and templates round-trip through the real MCP tools and
-/// HTTP read routes, and the figures switch gates them.
+/// HTML figures and templates round-trip through the real MCP tools and
+/// HTTP read/host routes, and the figures switch gates them.
 #[tokio::test]
-async fn native_figures_and_templates_round_trip() {
+async fn html_figures_and_templates_round_trip() {
     let _figures_lock = FIGURES_SWITCH_LOCK.lock().await;
     let server = server(None).await;
     patterm_server::figures::enabled(&server.app.db)
         .await
         .expect("init figures switch");
     let fixture = tempfile::Builder::new()
-        .prefix("patterm-native-figures-")
+        .prefix("patterm-html-figures-")
         .rand_bytes(6)
         .tempdir()
         .expect("fixture root");
@@ -6705,26 +6705,26 @@ async fn native_figures_and_templates_round_trip() {
         .await
         .expect("external MCP");
 
-    let script = "const ui = require(\"@rune/ui\"); const patterm = require(\"patterm\"); module.exports = { render() { return ui.col([], [ui.text(`cards ${patterm.data && patterm.data.title}`)]); } };";
+    let html = "<!doctype html><html><body><h1 id=\"t\"></h1><script>document.getElementById('t').textContent = (window.patterm.data && window.patterm.data.title) || 'Direct';</script></body></html>";
     let schema = json!({
         "type": "object",
         "required": ["title"],
         "properties": { "title": { "type": "string" } }
     });
     let publish = |version: u32| {
-        let script = script.to_owned();
+        let html = html.to_owned();
         let schema = schema.clone();
         let socket = socket.clone();
         async move {
             mcp_request(
                 &socket,
                 &json!({
-                    "tool": "figure_template_publish",
+                    "tool": "template_publish",
                     "identity": "identity-orch",
                     "args": {
                         "name": "cards/verdict",
                         "description": format!("Verdict card v{version}"),
-                        "script": script,
+                        "html": html,
                         "schema": schema,
                         "example": { "title": format!("Example {version}") }
                     }
@@ -6743,7 +6743,7 @@ async fn native_figures_and_templates_round_trip() {
     assert_eq!(second["result"]["version"], 2, "{second}");
     let listed = mcp_request(
         &socket,
-        &json!({ "tool": "figure_template_list", "identity": "identity-orch", "args": {} }),
+        &json!({ "tool": "template_list", "identity": "identity-orch", "args": {} }),
     )
     .await;
     assert_eq!(listed["result"]["templates"][0]["name"], "cards/verdict");
@@ -6751,7 +6751,7 @@ async fn native_figures_and_templates_round_trip() {
     assert_eq!(listed["result"]["templates"][0]["versions"], 2);
     let fetched = mcp_request(
         &socket,
-        &json!({ "tool": "figure_template_get", "identity": "identity-orch", "args": { "name": "cards/verdict", "version": 1 } }),
+        &json!({ "tool": "template_get", "identity": "identity-orch", "args": { "name": "cards/verdict", "version": 1 } }),
     )
     .await;
     assert_eq!(fetched["result"]["version"], 1);
@@ -6761,7 +6761,7 @@ async fn native_figures_and_templates_round_trip() {
     let template_figure = mcp_request(
         &socket,
         &json!({
-            "tool": "figure_render",
+            "tool": "html_render",
             "identity": "identity-orch",
             "args": {
                 "id": "card_one",
@@ -6788,9 +6788,9 @@ async fn native_figures_and_templates_round_trip() {
     let direct = mcp_request(
         &socket,
         &json!({
-            "tool": "figure_render",
+            "tool": "html_render",
             "identity": "identity-orch",
-            "args": { "title": "Direct", "script": script }
+            "args": { "title": "Direct", "html": html }
         }),
     )
     .await;
@@ -6802,26 +6802,10 @@ async fn native_figures_and_templates_round_trip() {
     );
     let direct_sha = direct["result"]["sha256"].as_str().unwrap().to_owned();
 
-    let rejected = mcp_request(
-        &socket,
-        &json!({
-            "tool": "figure_render",
-            "identity": "identity-orch",
-            "args": { "title": "Broken", "html": "<b>not native</b>" }
-        }),
-    )
-    .await;
-    assert!(
-        rejected["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("figure_render"))
-            || rejected.to_string().contains("html"),
-        "legacy HTML key is rejected by figure_render: {rejected}"
-    );
     let bad_data = mcp_request(
         &socket,
         &json!({
-            "tool": "figure_render",
+            "tool": "html_render",
             "identity": "identity-orch",
             "args": { "title": "Bad", "template": "cards/verdict", "data": { "title": 7 } }
         }),
@@ -6833,8 +6817,8 @@ async fn native_figures_and_templates_round_trip() {
     );
 
     let execute_code = format!(
-        "return await patterm.figure_render({{ title: \"Inside\", script: {} }});",
-        serde_json::to_string(script).expect("script JSON")
+        "return await patterm.html_render({{ title: \"Inside\", html: {} }});",
+        serde_json::to_string(html).expect("html JSON")
     );
     let executed = mcp_request(
         &socket,
@@ -6850,25 +6834,24 @@ async fn native_figures_and_templates_round_trip() {
         .as_array()
         .expect("execute figures");
     assert_eq!(run_figures.len(), 1, "{executed}");
-    assert_eq!(run_figures[0]["kind"], "native");
     let execute_sha = run_figures[0]["sha256"]
         .as_str()
         .expect("execute figure sha");
     let executed_stored = server
         .app
-        .get(format!("/api/native-figures/{execute_sha}"))
+        .get(format!("/api/figures/{execute_sha}"))
         .header("host", HOST)
         .await;
     executed_stored.assert_ok();
     assert_eq!(
-        executed_stored.json()["page"]["script"],
-        script,
-        "code-mode native figures are stored and readable"
+        executed_stored.json()["page"]["html"],
+        html,
+        "code-mode HTML figures are stored and readable"
     );
 
     let stored_template = server
         .app
-        .get(format!("/api/native-figures/{template_sha}"))
+        .get(format!("/api/figures/{template_sha}"))
         .header("host", HOST)
         .await;
     stored_template.assert_ok();
@@ -6876,32 +6859,61 @@ async fn native_figures_and_templates_round_trip() {
     assert_eq!(stored_template["page"]["template"], "cards/verdict");
     assert_eq!(stored_template["page"]["data"]["title"], "Green");
     assert_eq!(stored_template["template"]["version"], 1);
+
+    let template_doc = server
+        .app
+        .get(format!("/api/figures/{template_sha}/document"))
+        .header("host", HOST)
+        .await;
+    template_doc.assert_ok();
+    let template_doc = template_doc.json();
+    assert_eq!(template_doc["title"], "Verdict");
+    assert_eq!(template_doc["sourceHtml"], html);
+    assert!(
+        template_doc["html"]
+            .as_str()
+            .is_some_and(|body| body.contains("patterm-theme") && body.contains("\"Green\"")),
+        "assembled HTML document includes theme, bootstrap, and template data: {template_doc}"
+    );
+    server
+        .app
+        .get(format!("/figures/{template_sha}"))
+        .header("host", HOST)
+        .await
+        .assert_ok();
+    server
+        .app
+        .get("/figure-host.js")
+        .header("host", HOST)
+        .await
+        .assert_ok();
+
     let stored_direct = server
         .app
-        .get(format!("/api/native-figures/{direct_sha}"))
+        .get(format!("/api/figures/{direct_sha}"))
         .header("host", HOST)
         .await;
     stored_direct.assert_ok();
-    assert_eq!(stored_direct.json()["page"]["script"], script);
+    assert_eq!(stored_direct.json()["page"]["html"], html);
     server
         .app
-        .get("/api/native-figures/not-a-hash")
+        .get("/api/figures/not-a-hash")
         .header("host", HOST)
         .await
         .assert_status(404);
 
     let page = server
         .app
-        .get("/api/native-figure-templates/page?name=cards%2Fverdict&version=1")
+        .get("/api/figure-templates/page?name=cards%2Fverdict&version=1")
         .header("host", HOST)
         .await;
     page.assert_ok();
     let page = page.json();
-    assert_eq!(page["script"], script);
+    assert_eq!(page["html"], html);
     assert!(page["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
     let history = server
         .app
-        .get("/api/settings/native-figure-templates")
+        .get("/api/settings/figure-templates")
         .header("host", HOST)
         .await;
     history.assert_ok();
@@ -6915,14 +6927,19 @@ async fn native_figures_and_templates_round_trip() {
     );
     let example = server
         .app
-        .get("/api/native-figure-templates/example?name=cards%2Fverdict&version=1")
+        .get("/api/figure-templates/example?name=cards%2Fverdict&version=1")
         .header("host", HOST)
         .await;
     example.assert_ok();
     let example = example.json();
     assert_eq!(example["name"], "cards/verdict");
     assert_eq!(example["version"], 1);
-    assert_eq!(example["script"], script);
+    assert_eq!(example["sourceHtml"], html);
+    assert!(
+        example["html"]
+            .as_str()
+            .is_some_and(|body| body.contains("Example 1") && body.contains("patterm-theme"))
+    );
     assert!(
         example["sha256"]
             .as_str()
@@ -6931,14 +6948,14 @@ async fn native_figures_and_templates_round_trip() {
     assert_eq!(example["data"]["title"], "Example 1");
     server
         .app
-        .get("/api/native-figure-templates/example?name=cards%2Fverdict&version=99")
+        .get("/api/figure-templates/example?name=cards%2Fverdict&version=99")
         .header("host", HOST)
         .await
         .assert_status(404);
     assert_eq!(
         mcp_request(
             &socket,
-            &json!({ "tool": "figure_template_list", "identity": "identity-orch", "args": {} }),
+            &json!({ "tool": "template_list", "identity": "identity-orch", "args": {} }),
         )
         .await["result"]["templates"][0]["version"],
         2,
@@ -6957,7 +6974,7 @@ async fn native_figures_and_templates_round_trip() {
     patterm_server::figures::enabled(&server.app.db)
         .await
         .expect("reload figures switch");
-    for tool in ["figure_render", "html_render", "figure_template_list"] {
+    for tool in ["html_render", "figure_render", "template_list"] {
         let reply = mcp_request(
             &socket,
             &json!({ "tool": tool, "identity": "identity-orch", "args": {} }),
@@ -14118,22 +14135,22 @@ async fn mcp_apps_capture_isolation_and_pinned_bridge_work_alongside_native_figu
         .json();
     assert_eq!(res_read["contents"][0]["uri"], "data://charts/points");
 
-    // 7. Native Rune figures (`figure_render`) continue working alongside MCP Apps.
-    let native = mcp_request(
+    // 7. HTML figures (`html_render`) work alongside MCP Apps.
+    let html_fig = mcp_request(
         &socket,
         &json!({
-            "tool": "figure_render",
+            "tool": "html_render",
             "identity": "identity-orch",
             "args": {
-                "id": "native_ok",
-                "title": "Native Companion",
-                "script": "const ui = require(\"@rune/ui\"); module.exports = { render() { return ui.text(\"ok\"); } };"
+                "id": "html_ok",
+                "title": "HTML Companion",
+                "html": "<p>ok</p>"
             }
         }),
     )
     .await;
-    assert_eq!(native["result"]["ok"], true, "{native}");
-    assert_eq!(native["result"]["ref"], "[patterm_figure:native_ok]");
+    assert_eq!(html_fig["result"]["ok"], true, "{html_fig}");
+    assert_eq!(html_fig["result"]["ref"], "[patterm_figure:html_ok]");
 
     // 8. Unknown-tool suggestions must never reveal app-only tool names to the model.
     let unknown_suggest = mcp_request(

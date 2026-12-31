@@ -2032,8 +2032,9 @@ impl AppState {
     }
 
     /// Send a prompt under a new id. Its row shows at once, pending until the harness
-    /// accepts it.
-    fn push_prompt(&mut self, text: &str, attachments: Value) {
+    /// accepts it. Returns `Some(message_id)` when a live RPC was dispatched, or
+    /// `None` when accepted locally in demo mode.
+    fn push_prompt(&mut self, text: &str, attachments: Value) -> Option<String> {
         self.next_msg_seq += 1;
         let message_id = uuid::new_v4();
         self.messages.push(sent_row(&message_id, text, &attachments));
@@ -2044,7 +2045,9 @@ impl AppState {
         if !self.send_prompt(&message_id, text, attachments) {
             // Demo mode: there is no harness to answer, so accept it locally.
             self.conversation.optimistic.remove(&message_id);
+            return None;
         }
+        Some(message_id)
     }
 
     /// Resend a prompt whose send failed, reusing its message id: the host answers a repeated
@@ -2116,15 +2119,16 @@ impl AppState {
         )
     }
 
-    /// A native figure's `patterm.answer`: send the choice as an ordinary user
-    /// prompt through the same optimistic/delivery path as the composer,
-    /// without touching the draft. The caller gates controlling/ended/sending.
-    pub(super) fn send_figure_answer_prompt(&mut self, text: &str) -> bool {
+    /// A figure's `patterm.answer` or MCP App message: send the choice as an
+    /// ordinary user prompt through the same optimistic/delivery path as the
+    /// composer, without touching the draft. Returns `None` if this window
+    /// cannot send, `Some(None)` when accepted locally (demo mode), or
+    /// `Some(Some(message_id))` while awaiting the live server send reply.
+    pub(super) fn send_figure_answer_prompt(&mut self, text: &str) -> Option<Option<String>> {
         if !self.figures_can_answer() {
-            return false;
+            return None;
         }
-        self.push_prompt(text, Value::Array(Vec::new()));
-        true
+        Some(self.push_prompt(text, Value::Array(Vec::new())))
     }
 
     /// Send one agent write over the socket. Only a live, controlling client writes.
@@ -2148,11 +2152,18 @@ impl AppState {
     }
 
     pub(crate) fn on_agent_send_reply(&mut self, message_id: &str, result: Option<&Value>) {
+        let delivery = result
+            .and_then(|value| serde_json::from_value::<AgentSent>(value.clone()).ok())
+            .map(|sent| sent.delivery);
+        let accepted = matches!(
+            delivery,
+            Some(DeliveryOutcome::Accepted) | Some(DeliveryOutcome::Held)
+        );
+        self.settle_figure_answer(message_id, accepted);
         let Some((ui, messages)) = self.outgoing_owner(message_id) else {
             return;
         };
-        let sent = result.and_then(|value| serde_json::from_value::<AgentSent>(value.clone()).ok());
-        match sent.map(|sent| sent.delivery) {
+        match delivery {
             Some(DeliveryOutcome::Accepted) | Some(DeliveryOutcome::Held) => {
                 self.accept_delivery(message_id);
             }
@@ -2178,6 +2189,7 @@ impl AppState {
     }
 
     pub(crate) fn on_agent_send_failed(&mut self, message_id: &str, error: String) {
+        self.settle_figure_answer(message_id, false);
         if self.conversation.optimistic.contains_key(message_id) {
             self.conversation.optimistic.insert(message_id.to_owned(), Some(error));
             let non_ready_sandbox = self
@@ -2778,6 +2790,7 @@ impl AppState {
     }
 
     pub(super) fn confirm_delivery(&mut self, mid: &str) {
+        self.settle_figure_answer(mid, true);
         let Some((ui, _)) = self.outgoing_owner(mid) else {
             return;
         };
@@ -2967,7 +2980,9 @@ impl AppState {
                 append_draft(editor, &text);
                 self.ensure_mention_host_data();
             }
-            QueueThen::Resend(text) => self.push_prompt(&text, Value::Array(Vec::new())),
+            QueueThen::Resend(text) => {
+                self.push_prompt(&text, Value::Array(Vec::new()));
+            }
         }
         self.refresh_conversation();
     }

@@ -398,8 +398,8 @@ async fn serve() -> anyhow::Result<u8> {
     patterm_server::figures::enabled(&app.db)
         .await
         .context("the figures setting could not be read")?;
-    let figures_data = config.data_dir.clone();
-    tokio::spawn(async move { patterm_server::figures::videos::prune(&figures_data).await });
+    let figures_app = app.clone();
+    tokio::spawn(async move { figures_app.figures.videos.prune().await });
     start_terminals(&app).await?;
     let history = app
         .history

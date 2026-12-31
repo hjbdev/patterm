@@ -21,7 +21,6 @@ jiff = { version = "=1.1.0", features = ["js"] }
 rune = { workspace = true, features = ["accessibility", "jpeg", "png", "svg", "woff2"] }
 rune-highlights = { workspace = true }
 rune-kit = { workspace = true }
-rune-psychoscript = { workspace = true }
 rune-theme-opencode = { workspace = true }
 patterm-protocol = { workspace = true }
 bytemuck = { workspace = true }

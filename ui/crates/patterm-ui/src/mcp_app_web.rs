@@ -1,19 +1,33 @@
-//! WebAssembly (`wasm32`) DOM overlay bridge for sandboxed HTML MCP Apps.
+//! WebAssembly (`wasm32`) DOM overlay bridge for sandboxed HTML Figures and
+//! MCP Apps.
 //!
-//! On browsers, Rune draws to a `<canvas>`, while MCP Apps execute inside
-//! opaque-origin sandboxed `<iframe>` elements managed by `/mcp-app-host.js`.
-//! This module syncs each visible MCP App card's Rune drawn layout rect (clipped
-//! to the transcript scroll viewport) to its DOM iframe overlay and routes
-//! `ui/notifications/size-changed`, `ui/request-display-mode`, and
-//! host-confirmed `ui/message` callbacks back into `AppState`.
+//! On browsers, Rune draws to a `<canvas>`, while sandboxed HTML Figures and
+//! MCP Apps execute inside opaque-origin `<iframe>` elements managed by
+//! `/figure-host.js` and `/mcp-app-host.js`. This module syncs each visible
+//! card's Rune drawn layout rect (clipped to the transcript scroll viewport) to
+//! its DOM iframe overlay and routes resize, fullscreen, and host-confirmed
+//! message/answer callbacks back into `AppState`.
 //!
 //! On native targets (Linux, macOS, Windows, Android) every function is a no-op;
-//! native cards open Patterm's standalone `/mcp-apps/{sha256}` host page in the
-//! system browser.
+//! desktop uses `mcp_app_desktop.rs` (CEF OSR) and Android uses
+//! `mcp_app_android.rs` (`WebView` + `WebMessagePort`).
 
-use patterm_protocol::figures::StoredMcpAppFigure;
+use std::collections::HashMap;
 
-/// One MCP App slot's layout and visibility snapshot synced from Rune each poll.
+use patterm_protocol::figures::{RenderedHtmlFigure, StoredMcpAppFigure};
+
+/// Payload mounted inside one WebAssembly DOM overlay slot.
+#[derive(Clone, Debug)]
+pub enum WebSlotPayload {
+    McpApp(StoredMcpAppFigure),
+    HtmlFigure {
+        doc: RenderedHtmlFigure,
+        answers: HashMap<String, String>,
+        can_answer: bool,
+    },
+}
+
+/// One sandboxed HTML slot's layout and visibility snapshot synced from Rune.
 #[derive(Clone, Debug)]
 pub struct WebAppSlot {
     pub key: String,
@@ -21,16 +35,19 @@ pub struct WebAppSlot {
     pub host: Option<String>,
     pub rect: [f32; 4],
     pub fullscreen: bool,
-    pub figure: StoredMcpAppFigure,
+    pub payload: WebSlotPayload,
 }
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    use super::WebAppSlot;
-    use patterm_protocol::figures::StoredMcpAppFigure;
+    use std::collections::HashMap;
+
+    use patterm_protocol::figures::{RenderedHtmlFigure, StoredMcpAppFigure};
     use serde::Serialize;
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::prelude::wasm_bindgen;
+
+    use super::{WebAppSlot, WebSlotPayload};
 
     #[derive(Serialize)]
     struct SyncPayload<'a> {
@@ -40,17 +57,27 @@ mod imp {
     }
 
     #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
     struct SlotDto<'a> {
         key: &'a str,
         sha256: &'a str,
+        kind: &'static str,
+        title: &'a str,
         host: Option<&'a str>,
         rect: [f32; 4],
         fullscreen: bool,
-        figure: &'a StoredMcpAppFigure,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        figure: Option<&'a StoredMcpAppFigure>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        doc: Option<&'a RenderedHtmlFigure>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        answers: Option<&'a HashMap<String, String>>,
+        can_answer: bool,
     }
 
     #[wasm_bindgen(inline_js = r#"
-let hostModulePromise = null;
+let mcpHostModulePromise = null;
+let htmlHostModulePromise = null;
 let layer = null;
 let fsOverlay = null;
 let fsBarTitle = null;
@@ -80,28 +107,39 @@ function refreshLayerVisibility() {
   }
 }
 
-function ensureHostModule() {
-  if (window.__pattermMcpApp) return Promise.resolve(window.__pattermMcpApp);
-  if (!hostModulePromise) {
-    hostModulePromise = new Promise((resolve, reject) => {
+function loadModule(globalKey, src, cache) {
+  if (window[globalKey]) return Promise.resolve(window[globalKey]);
+  if (!cache.promise) {
+    cache.promise = new Promise((resolve, reject) => {
       const script = document.createElement('script');
       script.type = 'module';
-      script.src = '/mcp-app-host.js';
+      script.src = src;
       script.onload = () => {
-        if (window.__pattermMcpApp) resolve(window.__pattermMcpApp);
+        if (window[globalKey]) resolve(window[globalKey]);
         else {
-          hostModulePromise = null;
-          reject(new Error('MCP App host module did not initialize'));
+          cache.promise = null;
+          reject(new Error(`Module ${src} did not initialize ${globalKey}`));
         }
       };
       script.onerror = () => {
-        hostModulePromise = null;
-        reject(new Error('Failed to load /mcp-app-host.js'));
+        cache.promise = null;
+        reject(new Error(`Failed to load ${src}`));
       };
       document.head.appendChild(script);
     });
   }
-  return hostModulePromise;
+  return cache.promise;
+}
+
+const mcpCache = { promise: null };
+const htmlCache = { promise: null };
+
+function ensureMcpHostModule() {
+  return loadModule('__pattermMcpApp', '/mcp-app-host.js', mcpCache);
+}
+
+function ensureHtmlHostModule() {
+  return loadModule('__pattermHtmlFigure', '/figure-host.js', htmlCache);
 }
 
 function ensureDom() {
@@ -131,7 +169,6 @@ function askToolConfirm(slotEl, req) {
   if (pendingToolConfirm) pendingToolConfirm(false);
   const title = `Allow ${req.serverName}.${req.toolName}?`;
   const body = `${req.hint}${req.description ? '\n' + req.description : ''}\n\nArguments:\n${JSON.stringify(req.arguments || {}, null, 2)}`;
-  // Inline confirmation card overlaid at the top of the app container.
   const bar = document.createElement('div');
   bar.style.cssText = 'position:absolute;inset:8px 8px auto 8px;z-index:5;background:#18181b;border:1px solid #3f3f46;border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;box-shadow:0 8px 24px rgba(0,0,0,0.45);font-family:system-ui,-apple-system,sans-serif;';
   const t = document.createElement('div');
@@ -218,10 +255,8 @@ export function pattermMcpAppSync(json) {
   const fsSlot = payload.slots.find((s) => s.fullscreen) || null;
   if (fsSlot) {
     fsOverlay.style.display = 'flex';
-    fsBarTitle.textContent = fsSlot.figure.title || 'MCP App';
+    fsBarTitle.textContent = fsSlot.title || 'Figure';
     fsExitBtn.onclick = () => callbacks && callbacks.onDisplayMode(fsSlot.key, false);
-    // Keep mounted iframes inside `layer` so entering/exiting fullscreen
-    // never reparents or reloads the iframe.
     layerShouldShow = true;
     layer.style.left = '0px';
     layer.style.top = '44px';
@@ -248,7 +283,7 @@ export function pattermMcpAppSync(json) {
 
   for (const slot of payload.slots) {
     let entry = mounted.get(slot.key);
-    if (entry && entry.sha256 !== slot.sha256) {
+    if (entry && (entry.sha256 !== slot.sha256 || entry.kind !== slot.kind)) {
       entry.destroy();
       mounted.delete(slot.key);
       entry = null;
@@ -261,6 +296,7 @@ export function pattermMcpAppSync(json) {
       box.appendChild(inner);
       entry = {
         sha256: slot.sha256,
+        kind: slot.kind,
         box,
         inner,
         handle: null,
@@ -287,32 +323,55 @@ export function pattermMcpAppSync(json) {
       };
       mounted.set(slot.key, entry);
       layer.appendChild(box);
-      ensureHostModule().then((mod) => {
-        if (entry.destroyed) return;
-        entry.handle = mod.mountMcpApp(inner, slot.figure, {
-          host: slot.host || null,
-          displayMode: slot.fullscreen ? 'fullscreen' : 'inline',
-          onSizeChanged(height) {
-            if (callbacks) callbacks.onSize(slot.key, height);
-          },
-          onDisplayModeChanged(mode) {
-            if (callbacks) callbacks.onDisplayMode(slot.key, mode === 'fullscreen');
-          },
-          onConfirmToolCall(req) {
-            return askToolConfirm(box, req);
-          },
-          onMessage(text) {
-            if (!callbacks) return Promise.resolve(false);
-            const token = nextMessageToken++;
-            return new Promise((resolve) => {
-              messageWaiters.set(token, resolve);
-              callbacks.onMessage(slot.key, text, token);
-            });
-          },
+      const onMessage = (text) => {
+        if (!callbacks) return Promise.resolve(false);
+        const token = nextMessageToken++;
+        return new Promise((resolve) => {
+          messageWaiters.set(token, resolve);
+          callbacks.onMessage(slot.key, text, token);
         });
-      }).catch((err) => {
-        console.warn('Could not mount MCP App', err);
-      });
+      };
+      if (slot.kind === 'html_figure' && slot.doc) {
+        ensureHtmlHostModule().then((mod) => {
+          if (entry.destroyed) return;
+          entry.handle = mod.mountHtmlFigure(inner, slot.doc, {
+            host: slot.host || null,
+            answers: slot.answers || {},
+            canAnswer: Boolean(slot.canAnswer),
+            onSizeChanged(height) {
+              if (callbacks) callbacks.onSize(slot.key, height);
+            },
+            onOpenLink(url) {
+              window.open(url, '_blank', 'noopener,noreferrer');
+            },
+            onMessage,
+          });
+        }).catch((err) => {
+          console.warn('Could not mount HTML Figure', err);
+        });
+      } else if (slot.figure) {
+        ensureMcpHostModule().then((mod) => {
+          if (entry.destroyed) return;
+          entry.handle = mod.mountMcpApp(inner, slot.figure, {
+            host: slot.host || null,
+            displayMode: slot.fullscreen ? 'fullscreen' : 'inline',
+            onSizeChanged(height) {
+              if (callbacks) callbacks.onSize(slot.key, height);
+            },
+            onDisplayModeChanged(mode) {
+              if (callbacks) callbacks.onDisplayMode(slot.key, mode === 'fullscreen');
+            },
+            onConfirmToolCall(req) {
+              return askToolConfirm(box, req);
+            },
+            onMessage,
+          });
+        }).catch((err) => {
+          console.warn('Could not mount MCP App', err);
+        });
+      }
+    } else if (entry.kind === 'html_figure' && entry.handle && entry.handle.updateState) {
+      entry.handle.updateState(slot.answers || {}, Boolean(slot.canAnswer));
     }
 
     if (slot.fullscreen) {
@@ -322,17 +381,17 @@ export function pattermMcpAppSync(json) {
       entry.box.style.width = '100%';
       entry.box.style.height = '100%';
       entry.box.style.borderRadius = '0px';
-      if (entry.handle) entry.handle.setDisplayMode('fullscreen');
+      if (entry.handle && entry.handle.setDisplayMode) entry.handle.setDisplayMode('fullscreen');
     } else if (fsSlot) {
       entry.box.style.display = 'none';
     } else if (vp) {
       entry.box.style.display = 'block';
       entry.box.style.left = `${slot.rect[0] - vp[0]}px`;
       entry.box.style.top = `${slot.rect[1] - vp[1]}px`;
-      entry.box.style.width = `${Math.max(0, slot.rect[2])}px`;
-      entry.box.style.height = `${Math.max(0, slot.rect[3])}px`;
+      entry.box.style.width = `${Math.max(1, slot.rect[2])}px`;
+      entry.box.style.height = `${Math.max(1, slot.rect[3])}px`;
       entry.box.style.borderRadius = '8px';
-      if (entry.handle) entry.handle.setDisplayMode('inline');
+      if (entry.handle && entry.handle.setDisplayMode) entry.handle.setDisplayMode('inline');
     }
   }
 }
@@ -344,26 +403,71 @@ export function pattermMcpAppSync(json) {
             on_display_mode: &Closure<dyn FnMut(String, bool)>,
             on_message: &Closure<dyn FnMut(String, String, u32)>,
         );
+        #[wasm_bindgen(js_name = pattermMcpAppSync)]
+        fn js_sync(json: &str);
         #[wasm_bindgen(js_name = pattermMcpAppResolveMessage)]
         fn js_resolve_message(token: u32, accepted: bool);
         #[wasm_bindgen(js_name = pattermMcpAppClear)]
         fn js_clear();
-        #[wasm_bindgen(js_name = pattermMcpAppSync)]
-        fn js_sync(json: &str);
     }
 
     pub fn install(
-        on_size: impl Fn(String, f32) + 'static,
-        on_display_mode: impl Fn(String, bool) + 'static,
-        on_message: impl Fn(String, String, u32) + 'static,
+        on_size: impl FnMut(String, f32) + 'static,
+        on_display_mode: impl FnMut(String, bool) + 'static,
+        on_message: impl FnMut(String, String, u32) + 'static,
     ) {
-        let on_size = Closure::<dyn FnMut(String, f32)>::new(on_size);
-        let on_display_mode = Closure::<dyn FnMut(String, bool)>::new(on_display_mode);
-        let on_message = Closure::<dyn FnMut(String, String, u32)>::new(on_message);
+        let on_size = Closure::new(on_size);
+        let on_display_mode = Closure::new(on_display_mode);
+        let on_message = Closure::new(on_message);
         js_install(&on_size, &on_display_mode, &on_message);
         on_size.forget();
         on_display_mode.forget();
         on_message.forget();
+    }
+
+    pub fn sync(visible: bool, viewport: Option<[f32; 4]>, slots: &[WebAppSlot]) {
+        let payload = SyncPayload {
+            visible,
+            viewport,
+            slots: slots
+                .iter()
+                .map(|slot| match &slot.payload {
+                    WebSlotPayload::McpApp(figure) => SlotDto {
+                        key: &slot.key,
+                        sha256: &slot.sha256,
+                        kind: "mcp_app",
+                        title: &figure.title,
+                        host: slot.host.as_deref(),
+                        rect: slot.rect,
+                        fullscreen: slot.fullscreen,
+                        figure: Some(figure),
+                        doc: None,
+                        answers: None,
+                        can_answer: false,
+                    },
+                    WebSlotPayload::HtmlFigure {
+                        doc,
+                        answers,
+                        can_answer,
+                    } => SlotDto {
+                        key: &slot.key,
+                        sha256: &slot.sha256,
+                        kind: "html_figure",
+                        title: &doc.title,
+                        host: slot.host.as_deref(),
+                        rect: slot.rect,
+                        fullscreen: slot.fullscreen,
+                        figure: None,
+                        doc: Some(doc),
+                        answers: Some(answers),
+                        can_answer: *can_answer,
+                    },
+                })
+                .collect(),
+        };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            js_sync(&json);
+        }
     }
 
     pub fn resolve_message(token: u32, accepted: bool) {
@@ -373,36 +477,15 @@ export function pattermMcpAppSync(json) {
     pub fn clear() {
         js_clear();
     }
-
-    pub fn sync(visible: bool, viewport: Option<[f32; 4]>, slots: &[WebAppSlot]) {
-        let payload = SyncPayload {
-            visible,
-            viewport,
-            slots: slots
-                .iter()
-                .map(|slot| SlotDto {
-                    key: &slot.key,
-                    sha256: &slot.sha256,
-                    host: slot.host.as_deref(),
-                    rect: slot.rect,
-                    fullscreen: slot.fullscreen,
-                    figure: &slot.figure,
-                })
-                .collect(),
-        };
-        if let Ok(json) = serde_json::to_string(&payload) {
-            js_sync(&json);
-        }
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::WebAppSlot;
 
+    pub fn sync(_visible: bool, _viewport: Option<[f32; 4]>, _slots: &[WebAppSlot]) {}
     pub fn resolve_message(_token: u32, _accepted: bool) {}
     pub fn clear() {}
-    pub fn sync(_visible: bool, _viewport: Option<[f32; 4]>, _slots: &[WebAppSlot]) {}
 }
 
 #[cfg(target_arch = "wasm32")]

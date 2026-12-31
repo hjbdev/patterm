@@ -1,4 +1,4 @@
-//! Settings › Figures: the agents' figures switch and saved native templates.
+//! Settings › Figures: the agents' figures switch and saved HTML templates.
 
 use rune::{Cx, El, col, row, text};
 use rune_kit::Kit;
@@ -14,7 +14,7 @@ use crate::state::usage::ago_label;
 
 use super::{Fit, settings_item, settings_list, settings_row, settings_section, subtle_badge};
 
-pub(super) fn figure_sections(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit) -> Vec<El> {
+pub(super) fn figure_sections(s: &AppState, _cx: &Cx<AppState>, k: &Kit, fit: Fit) -> Vec<El> {
     let enabled = s.settings.figures.enabled;
     let toggle = forms::switch_only(
         enabled.unwrap_or(true),
@@ -32,7 +32,7 @@ pub(super) fn figure_sections(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit
         settings_row(
             "Figures in replies",
             Some(
-                "Shows native Rune figures (figure_render) and sandboxed HTML MCP Apps from external MCP servers in agent replies. Turning this off removes figure tools and stops capturing new MCP Apps; figures already in conversations still show."
+                "Shows sandboxed HTML figures (html_render) and MCP Apps from external MCP servers in agent replies. Turning this off removes figure tools and stops capturing new MCP Apps; figures already in conversations still show."
                     .into(),
             ),
             toggle,
@@ -46,7 +46,7 @@ pub(super) fn figure_sections(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit
         None => (Vec::new(), "Loading templates…"),
         Some(rows) if rows.is_empty() => (Vec::new(), "No templates yet."),
         Some(rows) => (
-            rows.iter().map(|entry| template_item(s, cx, entry, k, fit)).collect(),
+            rows.iter().map(|entry| template_item(s, entry, k, fit)).collect(),
             "No templates yet.",
         ),
     };
@@ -54,7 +54,7 @@ pub(super) fn figure_sections(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit
         "figures-templates",
         "Templates",
         Some(
-            "Saved native figures agents fill with data instead of writing PsychoScript each time. Agents publish them with figure_template_publish. A version never changes once published, and every figure keeps the version it drew.",
+            "Saved HTML figure templates agents fill with data instead of writing HTML each time. Agents publish them with template_publish. A version never changes once published, and every figure keeps the version it drew.",
         ),
         None,
         settings_list("figure-templates", items, empty),
@@ -63,13 +63,7 @@ pub(super) fn figure_sections(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit
     vec![agents, templates]
 }
 
-fn template_item(
-    s: &AppState,
-    cx: &Cx<AppState>,
-    entry: &FigureTemplateRow,
-    k: &Kit,
-    fit: Fit,
-) -> El {
+fn template_item(s: &AppState, entry: &FigureTemplateRow, k: &Kit, fit: Fit) -> El {
     let c = crate::ds::c();
     let version = &entry.version;
     let slug = version.name.replace('/', "-");
@@ -130,15 +124,14 @@ fn template_item(
     };
     let mut wrap = col().key(key).w_full().min_w(0.0).child(row);
     if let Some(example) = active {
-        wrap = wrap.child(example_preview(example, cx));
+        wrap = wrap.child(example_preview(example));
     }
     wrap
 }
 
-/// Read-only native example preview for one template version: the script runs
-/// with `patterm.answer` disabled and only the host-rendered example text and
-/// `@rune/ui` output appear. No HTML is executed.
-fn example_preview(example: &FigureExamplePreview, cx: &Cx<AppState>) -> El {
+/// Read-only HTML template example inspector showing example JSON data and
+/// template HTML source.
+fn example_preview(example: &FigureExamplePreview) -> El {
     let c = crate::ds::c();
     let slug = example.name.replace('/', "-");
     let key = format!("settings-figure-example-preview-{slug}-{}", example.version);
@@ -186,28 +179,29 @@ fn example_preview(example: &FigureExamplePreview, cx: &Cx<AppState>) -> El {
                     .wrap_anywhere()
                     .selectable(true),
             ),
-        FigureExampleStatus::Ready { host, .. } => {
-            if let Some(error) = host.error() {
-                col()
-                    .key(format!("{key}:stopped"))
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .padding(12.0)
-                    .radius(10.0)
-                    .fill(c.danger.alpha(0.10))
-                    .border(1.0, c.danger.alpha(0.40))
-                    .child(text("This example stopped").font(ty::tool_row_medium()).color(c.danger))
-                    .child(
-                        text(error)
-                            .font(ty::caption())
-                            .color(c.text_soft)
-                            .wrap_anywhere()
-                            .selectable(true),
-                    )
-            } else {
-                col().key(format!("{key}:canvas")).w_full().min_w(0.0).child(host.view(cx))
-            }
+        FigureExampleStatus::Ready {
+            source_html, data, ..
+        } => {
+            let pretty_data =
+                serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());
+            let source = format!("Example data:\n{pretty_data}\n\nTemplate HTML:\n{source_html}");
+            col()
+                .key(format!("{key}:canvas"))
+                .w_full()
+                .min_w(0.0)
+                .max_h(260.0)
+                .padding(10.0)
+                .radius(10.0)
+                .fill(c.composer_bg)
+                .border(1.0, c.border_subtle)
+                .scroll(rune::ScrollSpec::default())
+                .child(
+                    text(source)
+                        .font(ty::mono_xs())
+                        .color(c.text_muted)
+                        .wrap_anywhere()
+                        .selectable(true),
+                )
         }
     };
     col()

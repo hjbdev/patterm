@@ -12,7 +12,6 @@ mod bot_faces;
 pub mod comet;
 pub mod components;
 pub mod ds;
-pub mod figure;
 pub mod fonts;
 pub mod history;
 pub mod mcp_app_android;
@@ -99,11 +98,6 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.mobile_screen = MobileScreen::Detail;
         s.shell.mobile_section = MobileSection::Diff;
         s.toggle_diff_mode(DiffMode::Split);
-    }),
-    ("figure", |s| {
-        s.tab = Tab::Figure;
-        s.mobile_screen = MobileScreen::Detail;
-        s.shell.mobile_section = MobileSection::Threads;
     }),
     ("mobile-bots", |s| {
         s.mobile_screen = MobileScreen::Detail;
@@ -633,8 +627,7 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
             crate::state::settings::notifications::set_waker(waker.clone());
             s.figures.set_waker(waker.clone());
             crate::mcp_app_desktop::set_waker(waker.clone());
-            crate::mcp_app_android::set_waker(waker.clone());
-            s.figure.set_waker(waker);
+            crate::mcp_app_android::set_waker(waker);
         }),
         poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),
         on_key: Some(app_on_key),

@@ -59,7 +59,7 @@ pub fn project(
     child: bool,
 ) -> String {
     let figure_line = if figures {
-        "\n- Show charts, diagrams and mockups with figure_render; put its [patterm_figure:id] on its own line."
+        "\n- Show charts, diagrams and mockups with html_render; put its [patterm_figure:id] on its own line."
     } else {
         ""
     };

@@ -600,10 +600,10 @@ pub fn classify_tool_name(name: &str) -> (BotPresenceCategory, &'static str) {
         name,
         "html_render"
             | "html_preview"
+            | "template_list"
+            | "template_get"
+            | "template_publish"
             | "figure_render"
-            | "figure_template_list"
-            | "figure_template_get"
-            | "figure_template_publish"
             | "image-generator"
             | "generate_image"
     ) {

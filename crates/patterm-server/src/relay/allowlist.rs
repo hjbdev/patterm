@@ -155,9 +155,20 @@ pub const ROUTES: &[Route] = &[
         "settings_figure_templates",
     ),
     route("GET", "/api/figure-templates/page", "figure_template_page"),
+    route(
+        "GET",
+        "/api/figure-templates/example",
+        "figure_template_example",
+    ),
     route("GET", "/api/figures/{sha256}", "figure_get"),
-    // Native Rune figures, reached by `?host=` too so paired transcripts draw
-    // their stored pages and template versions from the owning host.
+    route(
+        "GET",
+        "/api/figures/{sha256}/document",
+        "figure_document_get",
+    ),
+    // Read-only native PsychoScript figure routes retained so paired hosts on
+    // older releases (e.g. 0.10.0-beta.2) can still read stored figures and
+    // templates. Write tools and the Rune VM stay retired.
     route(
         "GET",
         "/api/settings/native-figure-templates",

@@ -81,6 +81,7 @@ mod imp {
         pixels: Option<Pixels>,
         frame_size: [u32; 2],
         error: Option<String>,
+        figure_state: Option<(HashMap<String, String>, bool)>,
     }
 
     struct RunningEngine {
@@ -286,6 +287,7 @@ mod imp {
             && let Some(dir) = exe.parent()
         {
             for candidate in [
+                dir.join("../Helpers/patterm-browser-engine.app/Contents/MacOS").join(bin_name),
                 dir.join(bin_name),
                 dir.join("browser-engine").join(bin_name),
                 dir.join("browser-engine/Contents/MacOS").join(bin_name),
@@ -388,6 +390,7 @@ mod imp {
                 pixels: None,
                 frame_size: [w, h],
                 error: None,
+                figure_state: None,
             },
         );
         mgr.send(&McpAppEngineCommand::Open {
@@ -444,6 +447,25 @@ mod imp {
                 fullscreen,
             });
         }
+    }
+
+    pub fn sync_figure_state(slot_key: &str, answers: &HashMap<String, String>, can_answer: bool) {
+        let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = mgr.slots.get_mut(slot_key) else {
+            return;
+        };
+        let unchanged = slot.figure_state.as_ref().is_some_and(|(prev_answers, prev_can)| {
+            *prev_can == can_answer && prev_answers == answers
+        });
+        if unchanged {
+            return;
+        }
+        slot.figure_state = Some((answers.clone(), can_answer));
+        mgr.send(&McpAppEngineCommand::SetFigureState {
+            slot_key: slot_key.to_owned(),
+            answers: answers.clone(),
+            can_answer,
+        });
     }
 
     pub fn resolve_message(slot_key: &str, token: u32, accepted: bool) {
@@ -680,6 +702,12 @@ mod imp {
         None
     }
     pub fn set_display_mode(_slot_key: &str, _fullscreen: bool) {}
+    pub fn sync_figure_state(
+        _slot_key: &str,
+        _answers: &std::collections::HashMap<String, String>,
+        _can_answer: bool,
+    ) {
+    }
     pub fn resolve_message(_slot_key: &str, _token: u32, _accepted: bool) {}
     pub fn send_mouse_move(_slot_key: &str, _x: i32, _y: i32, _leave: bool, _modifiers: u32) {}
     pub fn send_mouse_button(
@@ -720,5 +748,5 @@ mod imp {
 pub use imp::{
     clear, ensure_slot, is_available, poll_events, resolve_message, retain_slots, send_focus,
     send_key, send_mouse_button, send_mouse_move, send_text, send_wheel, set_display_mode,
-    set_waker, shutdown, slot_error, slot_frame, status,
+    set_waker, shutdown, slot_error, slot_frame, status, sync_figure_state,
 };

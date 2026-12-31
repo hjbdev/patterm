@@ -622,17 +622,18 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
         {
             row.is_quiet_memory = quiet_memory_output(&output);
         }
-        if status != Status::Failed && patterm_tool(target, &["figure_render", "figure.render"]) {
-            row.figure = figure_create_from_call(&call.args, &result, &state, &output);
+        if status != Status::Failed && patterm_tool(target, &["html_render", "html.render"]) {
+            row.html_figure = html_figure_from_call(&call.args, &result, &state, &output);
         }
         if status == Status::Completed
             && !row.tool_failed
-            && patterm_tool(target, &["html_render", "html.render"])
+            && patterm_tool(target, &["figure_render", "figure.render"])
         {
-            row.html_figure_id = find_reply_value(&result, &state, &output, "ref", &|value| {
-                let id = value.as_str()?.strip_prefix("[patterm_figure:")?.strip_suffix(']')?;
-                crate::figure::valid_figure_id(id).then(|| id.to_owned())
-            });
+            row.retired_native_figure_id =
+                find_reply_value(&result, &state, &output, "ref", &|value| {
+                    let id = value.as_str()?.strip_prefix("[patterm_figure:")?.strip_suffix(']')?;
+                    super::figures::valid_figure_id(id).then(|| id.to_owned())
+                });
         }
         if status != Status::Failed && patterm_tool(target, &["execute"]) {
             row.execute_figures = executed_figures(&result, &state, &output);
@@ -657,88 +658,34 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
     }
 }
 
-/// Parses a native `figure_render` call and its reply, mirroring Vue's
-/// `figurePage` / `figureTemplate` / `figureId` extraction for the wrapper
-/// shapes each harness uses.
-fn figure_create_from_call(
+/// Parses an `html_render` call and its reply to extract its figure ID and
+/// content-addressed stored SHA-256.
+fn html_figure_from_call(
     args: &Map<String, Value>,
     result: &Value,
     state: &Value,
     output: &str,
-) -> Option<super::types::FigureCreate> {
-    use super::types::{FigureCreate, FigureSource};
-    let title = args
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|title| !title.is_empty())?
-        .to_owned();
+) -> Option<super::types::HtmlFigureCall> {
     let id = args
         .get("id")
         .and_then(Value::as_str)
-        .filter(|id| crate::figure::valid_figure_id(id))
+        .filter(|id| super::figures::valid_figure_id(id))
         .map(str::to_owned)
         .or_else(|| {
             find_reply_value(result, state, output, "ref", &|value| {
                 let reference = value.as_str()?;
                 let id = reference.strip_prefix("[patterm_figure:")?.strip_suffix(']')?;
-                crate::figure::valid_figure_id(id).then(|| id.to_owned())
+                super::figures::valid_figure_id(id).then(|| id.to_owned())
             })
         })?;
-    let template = args
-        .get("template")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned);
-    let script = args
-        .get("script")
-        .and_then(Value::as_str)
-        .filter(|script| !script.is_empty())
-        .map(str::to_owned);
-    if template.is_none() && script.is_none() {
-        return None;
-    }
-    let template_ref = find_reply_value(result, state, output, "template", &|value| {
-        let object = value.as_object()?;
-        let name = object.get("name")?.as_str()?;
-        let version = object.get("version")?.as_u64().and_then(|v| u32::try_from(v).ok())?;
-        (version > 0 && !name.is_empty()).then(|| (name.to_owned(), version))
-    });
-    let source = if let Some(name) = template {
-        let version = template_ref
-            .filter(|(resolved, _)| *resolved == name)
-            .map(|(_, version)| version)
-            .or_else(|| {
-                args.get("version")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|v| *v > 0)
-            });
-        FigureSource::Template {
-            name,
-            version,
-            data: args.get("data").cloned().unwrap_or(Value::Null),
-        }
-    } else {
-        FigureSource::Script {
-            script: script.unwrap_or_default(),
-        }
-    };
     let sha256 = find_reply_value(result, state, output, "sha256", &|value| {
         let hash = value.as_str()?;
         super::figures::stored_hash(hash).then(|| hash.to_owned())
-    });
-    Some(FigureCreate {
-        id,
-        title,
-        source,
-        height: args.get("height").and_then(Value::as_i64),
-        sha256,
-    })
+    })?;
+    Some(super::types::HtmlFigureCall { id, sha256 })
 }
 
-/// Figures a code-mode `execute` result listed, including the `kind: "native"`
-/// entries Rune renders natively.
+/// Figures a code-mode `execute` result listed (`html_render` and MCP Apps).
 fn executed_figures(
     result: &Value,
     state: &Value,
@@ -807,7 +754,7 @@ fn parse_execute_figure_refs(entries: &[Value]) -> Vec<super::types::FigureStore
         let Some(id) = object
             .get("id")
             .and_then(Value::as_str)
-            .filter(|id| crate::figure::valid_figure_id(id))
+            .filter(|id| super::figures::valid_figure_id(id))
         else {
             continue;
         };
@@ -819,9 +766,9 @@ fn parse_execute_figure_refs(entries: &[Value]) -> Vec<super::types::FigureStore
             continue;
         };
         let kind = match object.get("kind").and_then(Value::as_str) {
-            Some("native") => super::types::FigureKind::Native,
+            Some("native") => super::types::FigureKind::RetiredNative,
             Some("mcp_app") => super::types::FigureKind::McpApp,
-            _ => super::types::FigureKind::LegacyHtml,
+            _ => super::types::FigureKind::Html,
         };
         out.push(super::types::FigureStoredRef {
             id: id.to_owned(),

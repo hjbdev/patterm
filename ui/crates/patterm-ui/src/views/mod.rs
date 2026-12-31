@@ -9,7 +9,6 @@ pub mod conversation;
 pub mod conversation_cards;
 pub mod diff;
 pub mod feed;
-pub mod figure;
 pub mod figures;
 pub mod gallery;
 pub mod get_started;
@@ -926,7 +925,6 @@ pub(crate) fn workspace_card(
         Tab::Bots => bots::view(s, k, cx, mobile),
         Tab::Terminal => terminal::view(s, k, mobile, terminal_touch::shown(cx)),
         Tab::Diff => diff::view(s, k, mobile, layer),
-        Tab::Figure => figure::view(s, k, cx, mobile),
         Tab::ProjectPages => project_pages::view_layered(s, k, mobile, layer),
         Tab::NewConversation => new_conversation::view(s, k, mobile, layer),
         Tab::Settings => settings::view(s, k, cx, mobile, layer),
@@ -5936,176 +5934,89 @@ mod verification {
     }
 
     #[test]
-    fn native_figures_render_in_transcript_by_token_and_send_answers() {
-        use crate::state::types::{ChatRow, FigureCreate, FigureSource};
+    fn html_figures_render_in_transcript_by_token_and_retire_native_figures() {
+        use crate::state::types::{ChatRow, HtmlFigureCall};
         use patterm_protocol::conversation::{MessageKind, Role};
-        let script = r#"
-const ui = require("@rune/ui");
-const patterm = require("patterm");
-let booted = false;
-module.exports = {
-  render() {
-    if (!booted) {
-      booted = true;
-      patterm.answer("boot", { label: "Auto", value: "auto" });
-    }
-    return ui.col({ key: "figure-root", pad: 8, gap: 6 }, [
-      ui.text("Native figure body", { key: "native-text", color: "text" }),
-      ui.row(
-        {
-          key: "native-pick",
-          role: "button",
-          px: 8,
-          py: 4,
-          onPress() { patterm.answer("pick", { label: "Yes", value: "yes" }); },
-        },
-        ["Pick Yes"]
-      ),
-      ui.row(
-        { key: "native-fake-confirm", role: "button", px: 8, py: 4 },
-        ["Send answer"]
-      ),
-    ]);
-  },
-};
-"#;
+
+        let sha = "c".repeat(64);
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;
         state.mobile_screen = MobileScreen::Detail;
-        state.composer = TextEdit::new("keep this draft");
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:8787".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = crate::state::ConnState::Live;
         state.messages = vec![
             ChatRow {
-                id: "fig_tool".into(),
+                id: "html_tool".into(),
                 role: Role::Assistant,
                 kind: MessageKind::Tool,
-                title: Some("Render figure".into()),
-                text: String::new(),
-                figure: Some(FigureCreate {
-                    id: "fig_demo".into(),
-                    title: "Native choice".into(),
-                    source: FigureSource::Script {
-                        script: script.into(),
-                    },
-                    height: None,
-                    sha256: Some("f".repeat(64)),
+                title: Some("Render HTML".into()),
+                html_figure: Some(HtmlFigureCall {
+                    id: "fig_html".into(),
+                    sha256: sha.clone(),
                 }),
                 ..ChatRow::default()
             },
             ChatRow {
-                id: "fig_reply".into(),
+                id: "html_reply".into(),
                 role: Role::Assistant,
                 kind: MessageKind::Text,
-                text: "Here is the choice:\n\n[patterm_figure:fig_demo]\n\nPick one.".into(),
+                text: "Here is the chart:\n\n[patterm_figure:fig_html]\n\nDone.".into(),
                 ..ChatRow::default()
             },
         ];
         let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         assert!(
-            find_live(&rt, "figure-fig_demo-0").is_some(),
-            "native figure card renders at its [patterm_figure:id] token"
+            find_live(&rt, "figure-fig_html-0:loading").is_some(),
+            "HTML figure card renders at its [patterm_figure:id] token"
         );
-        assert!(find_live(&rt, "figure-fig_demo-0:title").is_some());
-        assert!(find_live(&rt, "native-pick").is_some(), "figure script rendered");
-
-        // An unsolicited answer on load is staged for explicit host
-        // confirmation, never sent on its own.
-        rt.update(|s, tx| {
-            s.poll(0.1, tx);
+        rt.update(|s, _| {
+            s.figures_on_reply(
+                "figure:1:1",
+                true,
+                Some(serde_json::json!({
+                    "sha256": sha,
+                    "title": "Q4 Chart",
+                    "height": 340,
+                    "html": "<!doctype html><body><p>Chart</p></body>",
+                    "sourceHtml": "<p>Chart</p>",
+                })),
+                None,
+            );
         });
         settle(&mut rt);
-        assert!(
-            rt.state.messages.iter().all(|row| row.role != Role::User),
-            "a script's on-load answer must not send a prompt"
-        );
-        assert_eq!(
-            find_live(&rt, "figure-fig_demo-0:answer-confirm:text")
-                .and_then(|el| el.text)
-                .as_deref(),
-            Some("Answer to boot: Auto (auto)"),
-            "host confirmation shows the exact plain text"
-        );
-        click(&mut rt, "native-fake-confirm");
-        assert!(
-            rt.state.messages.iter().all(|row| row.role != Role::User),
-            "a script-rendered button cannot send the staged answer"
-        );
-        click(&mut rt, "figure-fig_demo-0:answer-confirm:cancel");
+        assert!(find_live(&rt, "figure-fig_html-0:title").is_some());
+        click(&mut rt, "figure-fig_html-0:source-toggle");
         settle(&mut rt);
-        assert!(find_live(&rt, "figure-fig_demo-0:answer-confirm").is_none());
-        assert!(rt.state.messages.iter().all(|row| row.role != Role::User));
+        assert!(find_live(&rt, "figure-fig_html-0:source-view").is_some());
 
-        click(&mut rt, "native-pick");
-        rt.update(|s, tx| {
-            s.poll(0.1, tx);
-        });
-        settle(&mut rt);
-        assert!(
-            rt.state.messages.iter().all(|row| row.role != Role::User),
-            "a figure click stages an answer for confirmation"
-        );
-        assert_eq!(
-            find_live(&rt, "figure-fig_demo-0:answer-confirm:text")
-                .and_then(|el| el.text)
-                .as_deref(),
-            Some("Answer to pick: Yes (yes)")
-        );
-        click(&mut rt, "figure-fig_demo-0:answer-confirm:send");
-        settle(&mut rt);
-        let answer = rt
-            .state
-            .messages
-            .iter()
-            .rev()
-            .find(|row| row.role == Role::User)
-            .map(|row| row.text.as_str());
-        assert_eq!(answer, Some("Answer to pick: Yes (yes)"));
-        assert_eq!(rt.state.composer.text, "keep this draft");
-        assert!(find_live(&rt, "figure-fig_demo-0:answer-confirm").is_none());
-
-        click(&mut rt, "figure-fig_demo-0:source-toggle");
-        settle(&mut rt);
-        assert!(find_live(&rt, "figure-fig_demo-0:source-view").is_some());
-
-        // An HTML figure from an older conversation is never run; a quiet
-        // note stands where the reply put it.
+        // A retired native figure from an older conversation shows a quiet note.
         rt.update(|s, _| {
             s.messages = vec![
                 ChatRow {
-                    id: "html_tool".into(),
+                    id: "old_native_tool".into(),
                     role: Role::Assistant,
                     kind: MessageKind::Tool,
-                    title: Some("Render figure".into()),
-                    tool_name: Some("mcp__patterm__html_render".into()),
-                    tool_target: Some("patterm: html_render".into()),
-                    tool_family: Some(patterm_protocol::tool_family::ToolFamily::Mcp),
-                    text: serde_json::json!({
-                        "ok": true,
-                        "ref": "[patterm_figure:html_1]",
-                        "sha256": "a".repeat(64),
-                    })
-                    .to_string(),
+                    retired_native_figure_id: Some("old_1".into()),
                     ..ChatRow::default()
                 },
                 ChatRow {
-                    id: "html_reply".into(),
+                    id: "old_native_reply".into(),
                     role: Role::Assistant,
                     kind: MessageKind::Text,
-                    text: "Here it is:\n\n[patterm_figure:html_1]".into(),
+                    text: "Older:\n\n[patterm_figure:old_1]".into(),
                     ..ChatRow::default()
                 },
             ];
-            s.messages[0].html_figure_id = Some("html_1".into());
             s.figures.reset();
         });
         settle(&mut rt);
         assert_eq!(
-            find_live(&rt, "figure-html_1-0").and_then(|el| el.text).as_deref(),
-            Some(crate::views::figures::HTML_FIGURE_NOTE)
-        );
-        assert!(
-            find_live(&rt, "html_tool:canvas").is_none(),
-            "HTML is never drawn in Rune"
+            find_live(&rt, "figure-old_1-0").and_then(|el| el.text).as_deref(),
+            Some(crate::views::figures::RETIRED_NATIVE_FIGURE_NOTE)
         );
     }
 

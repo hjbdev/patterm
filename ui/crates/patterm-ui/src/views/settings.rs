@@ -626,7 +626,7 @@ fn panel(
         ),
         SettingsSection::Figures => (
             "Figures",
-            "Agents can show charts, tables, diagrams, mockups, and questions in their replies as native figures, with figure_render. Each figure runs in a sandboxed VM that cannot reach Patterm or your files.",
+            "Agents can show interactive HTML figures (html_render) and MCP Apps from external MCP servers in their replies. Each figure runs in an opaque-origin sandbox that cannot reach Patterm or your files.",
             None,
             figures::figure_sections(s, cx, k, fit),
         ),
@@ -4128,45 +4128,12 @@ mod verification {
 
     #[test]
     fn figures_settings_show_example_preview_is_pinned_and_read_only() {
-        use crate::figure::NativeFigureHost;
         use crate::state::settings::figures::{
             FigureExamplePreview, FigureExampleStatus, FigureTemplateRow,
         };
         use patterm_protocol::figures::{TemplatePublisher, TemplateVersion};
-        use std::collections::HashMap;
-        use std::rc::Rc;
-        let script = r#"
-const ui = require("@rune/ui");
-const patterm = require("patterm");
-module.exports = {
-  render() {
-    return ui.col({ key: "example-root", pad: 8, gap: 6 }, [
-      ui.text(`can=${patterm.canAnswer}`, { key: "example-can", color: "text" }),
-      ui.row(
-        {
-          key: "example-answer",
-          role: "button",
-          px: 8,
-          py: 4,
-          onPress() {
-            try { patterm.answer("demo", { label: "Yes", value: "yes" }); } catch (e) {}
-          },
-        },
-        ["Answer example"]
-      ),
-    ]);
-  },
-};
-"#;
+        let source_html = r#"<div class="card"><h2 id="title"></h2></div>"#;
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
-            let host = Rc::new(NativeFigureHost::new(
-                "cards/verdict v2",
-                script,
-                &serde_json::json!({ "title": "Example 2" }),
-                "cards/verdict version 2".into(),
-                HashMap::new(),
-                false,
-            ));
             let mut s = settings_state(SettingsSection::Figures);
             s.messages.clear();
             s.conversation.observing = true;
@@ -4191,7 +4158,7 @@ module.exports = {
                 version: 2,
                 host: Some("mac-studio".into()),
                 status: FigureExampleStatus::Ready {
-                    host,
+                    source_html: source_html.into(),
                     data: serde_json::json!({ "title": "Example 2" }),
                     sha256: "b".repeat(64),
                 },
@@ -4207,27 +4174,8 @@ module.exports = {
             assert!(text.contains("Hide example"));
             assert!(text.contains("from mac-studio"));
             assert!(text.contains("Read-only preview"));
-            assert_eq!(
-                find(&rt, "example-can").and_then(|el| el.text).as_deref(),
-                Some("can=false"),
-                "the example script never has an answer bridge"
-            );
-
-            rt.update(|_, tx| tx.scroll_into_view("example-answer".to_owned()));
-            settle(&mut rt);
-            let [x, y, w, h] = find(&rt, "example-answer").expect("script button").target;
-            rt.pointer_down(x + w * 0.5, y + h * 0.5);
-            rt.pointer_up(x + w * 0.5, y + h * 0.5);
-            settle(&mut rt);
-            rt.update(|st, tx| {
-                st.poll(0.1, tx);
-            });
-            settle(&mut rt);
-            assert!(
-                rt.state.messages.iter().all(|row| !row.text.starts_with("Answer to demo")),
-                "a Settings example cannot send an answer prompt"
-            );
-            assert!(find(&rt, "figure-fig_demo-0:answer-confirm").is_none());
+            assert!(text.contains("\"title\": \"Example 2\""));
+            assert!(text.contains(source_html));
             assert!(rt.state.settings.figures.example.is_some());
 
             rt.update(|_, tx| {
