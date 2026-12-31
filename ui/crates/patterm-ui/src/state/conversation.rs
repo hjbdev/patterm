@@ -2152,19 +2152,24 @@ impl AppState {
     }
 
     pub(crate) fn on_agent_send_reply(&mut self, message_id: &str, result: Option<&Value>) {
+        let delivery = result
+            .and_then(|value| serde_json::from_value::<AgentSent>(value.clone()).ok())
+            .map(|sent| sent.delivery);
+        let accepted = matches!(
+            delivery,
+            Some(DeliveryOutcome::Accepted) | Some(DeliveryOutcome::Held)
+        );
+        self.settle_figure_answer(message_id, accepted);
         let Some((ui, messages)) = self.outgoing_owner(message_id) else {
             return;
         };
-        let sent = result.and_then(|value| serde_json::from_value::<AgentSent>(value.clone()).ok());
-        match sent.map(|sent| sent.delivery) {
+        match delivery {
             Some(DeliveryOutcome::Accepted) | Some(DeliveryOutcome::Held) => {
                 self.accept_delivery(message_id);
-                self.settle_figure_answer(message_id, true);
             }
             Some(DeliveryOutcome::Dropped) => {
                 ui.optimistic
                     .insert(message_id.to_owned(), Some("The agent dropped this prompt".into()));
-                self.settle_figure_answer(message_id, false);
             }
             Some(DeliveryOutcome::Uncertain) | None => {
                 ui.optimistic.insert(message_id.to_owned(), Some("Delivery uncertain".into()));
@@ -2179,7 +2184,6 @@ impl AppState {
                     message: "The agent did not confirm it received this prompt.".into(),
                     command: None,
                 });
-                self.settle_figure_answer(message_id, false);
             }
         }
     }
@@ -2786,6 +2790,7 @@ impl AppState {
     }
 
     pub(super) fn confirm_delivery(&mut self, mid: &str) {
+        self.settle_figure_answer(mid, true);
         let Some((ui, _)) = self.outgoing_owner(mid) else {
             return;
         };

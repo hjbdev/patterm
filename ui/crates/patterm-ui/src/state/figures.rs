@@ -1371,5 +1371,27 @@ mod tests {
             !s.figure_answers().contains_key("q_live"),
             "failed answer is excluded from figure_answers"
         );
+
+        // When the transcript echo arrives before `on_agent_send_reply`,
+        // `confirm_delivery` settles the in-flight answer so it never hangs.
+        assert!(s.mcp_app_stage_message("slot_1", "Answer to q_echo: Yes (yes)".into(), Some(43),));
+        let confirm = s.mcp_app_message_confirmation("slot_1").expect("echo staged");
+        assert!(s.mcp_app_confirm_message(confirm.token));
+        let echoed_id = s
+            .figures
+            .inner
+            .borrow()
+            .in_flight_answers
+            .keys()
+            .next()
+            .cloned()
+            .expect("echo answer tracked");
+        s.confirm_delivery(&echoed_id);
+        assert!(
+            s.figures.inner.borrow().in_flight_answers.is_empty(),
+            "transcript echo settles in-flight answer before RPC reply"
+        );
+        s.on_agent_send_reply(&echoed_id, Some(&serde_json::json!({ "delivery": "accepted" })));
+        assert!(s.figures.inner.borrow().in_flight_answers.is_empty());
     }
 }

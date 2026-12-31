@@ -179,23 +179,21 @@ async fn fetch_relayed_video_chunk(
     sha256: &str,
     offset: u64,
 ) -> AppResult<(RelayedVideoChunk, Vec<u8>)> {
-    let reply = {
-        let _lent = app.in_flight.lend_place();
-        app.peers
-            .request_via(
-                &peer.host_id,
-                peer.generation,
-                "client.figure_video.chunk",
-                Some(json!({
-                    "sha256": sha256,
-                    "offset": offset,
-                    "max_bytes": MAX_VIDEO_RELAY_CHUNK_BYTES,
-                })),
-                VIDEO_RELAY_TIMEOUT,
-            )
-            .await
-    }
-    .map_err(|error| error.for_owner(&peer.name))?;
+    let reply = app
+        .peers
+        .request_via(
+            &peer.host_id,
+            peer.generation,
+            "client.figure_video.chunk",
+            Some(json!({
+                "sha256": sha256,
+                "offset": offset,
+                "max_bytes": MAX_VIDEO_RELAY_CHUNK_BYTES,
+            })),
+            VIDEO_RELAY_TIMEOUT,
+        )
+        .await
+        .map_err(|error| error.for_owner(&peer.name))?;
     let chunk: RelayedVideoChunk = serde_json::from_value(reply)
         .map_err(|_| AppError::http(StatusCode::BAD_GATEWAY, "Malformed relayed video chunk"))?;
     if chunk.offset != offset || chunk.total_bytes > crate::figures::videos::MAX_VIDEO_BYTES {
@@ -247,7 +245,13 @@ async fn video(
         ));
     }
     if let UploadTarget::Peer(peer) = upload_target(&app, None, query.host.as_deref()).await? {
-        let (first, first_bytes) = fetch_relayed_video_chunk(&app, &peer, &sha256, 0).await?;
+        // Only the initial chunk runs while the HTTP handler holds an API
+        // in-flight slot; subsequent chunks stream after the handler returns
+        // and must never lend a slot that has already been released.
+        let (first, first_bytes) = {
+            let _lent = app.in_flight.lend_place();
+            fetch_relayed_video_chunk(&app, &peer, &sha256, 0).await
+        }?;
         let mime = allowed_video_mime(&first.mime)
             .ok_or_else(|| AppError::http(StatusCode::BAD_GATEWAY, "Unsupported video type"))?;
         let total = first.total_bytes;
