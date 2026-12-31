@@ -316,6 +316,11 @@ pub enum McpAppEngineCommand {
         slot_key: String,
         fullscreen: bool,
     },
+    SetFigureState {
+        slot_key: String,
+        answers: std::collections::HashMap<String, String>,
+        can_answer: bool,
+    },
     ResolveMessage {
         slot_key: String,
         token: u32,

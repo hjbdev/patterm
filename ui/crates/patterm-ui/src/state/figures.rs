@@ -131,6 +131,9 @@ struct FiguresInner {
     stored_html_figures: HashMap<String, Fetch<Rc<RenderedHtmlFigure>>>,
     stored_mcp_apps: HashMap<String, Fetch<Rc<StoredMcpAppFigure>>>,
     staged_message: Option<StagedHtmlMessage>,
+    /// Live figure answer RPCs (`message_id -> (slot_key, web_token)`) waiting
+    /// for the server's `agent_send:` reply before resolving the figure promise.
+    in_flight_answers: HashMap<String, (String, u32)>,
     slot_heights: HashMap<String, f32>,
     fullscreen: Option<String>,
     viewport: Option<[f32; 4]>,
@@ -182,6 +185,11 @@ impl FiguresState {
             mcp_app_web::resolve_message(web_token, false);
             mcp_app_desktop::resolve_message(&staged.slot_key, web_token, false);
             mcp_app_android::resolve_message(&staged.slot_key, web_token, false);
+        }
+        for (_, (slot_key, web_token)) in inner.in_flight_answers.drain() {
+            mcp_app_web::resolve_message(web_token, false);
+            mcp_app_desktop::resolve_message(&slot_key, web_token, false);
+            mcp_app_android::resolve_message(&slot_key, web_token, false);
         }
         mcp_app_web::clear();
         mcp_app_desktop::clear();
@@ -665,13 +673,43 @@ impl AppState {
             }
             return false;
         }
-        let sent = self.send_figure_answer_prompt(&staged.text);
-        if let Some(web_token) = staged.web_token {
-            mcp_app_web::resolve_message(web_token, sent);
-            mcp_app_desktop::resolve_message(&staged.slot_key, web_token, sent);
-            mcp_app_android::resolve_message(&staged.slot_key, web_token, sent);
+        match self.send_figure_answer_prompt(&staged.text) {
+            None => {
+                if let Some(web_token) = staged.web_token {
+                    mcp_app_web::resolve_message(web_token, false);
+                    mcp_app_desktop::resolve_message(&staged.slot_key, web_token, false);
+                    mcp_app_android::resolve_message(&staged.slot_key, web_token, false);
+                }
+                false
+            }
+            Some(None) => {
+                if let Some(web_token) = staged.web_token {
+                    mcp_app_web::resolve_message(web_token, true);
+                    mcp_app_desktop::resolve_message(&staged.slot_key, web_token, true);
+                    mcp_app_android::resolve_message(&staged.slot_key, web_token, true);
+                }
+                true
+            }
+            Some(Some(message_id)) => {
+                if let Some(web_token) = staged.web_token {
+                    self.figures
+                        .inner
+                        .borrow_mut()
+                        .in_flight_answers
+                        .insert(message_id, (staged.slot_key, web_token));
+                }
+                true
+            }
         }
-        sent
+    }
+
+    pub(crate) fn settle_figure_answer(&self, message_id: &str, accepted: bool) {
+        let entry = self.figures.inner.borrow_mut().in_flight_answers.remove(message_id);
+        if let Some((slot_key, web_token)) = entry {
+            mcp_app_web::resolve_message(web_token, accepted);
+            mcp_app_desktop::resolve_message(&slot_key, web_token, accepted);
+            mcp_app_android::resolve_message(&slot_key, web_token, accepted);
+        }
     }
 
     pub(crate) fn mcp_app_cancel_message(&mut self, token: u64) -> bool {
@@ -864,6 +902,8 @@ impl AppState {
                         title: slot.kind.title().to_owned(),
                         rect: slot.rect,
                         fullscreen: *fullscreen,
+                        answers: answers.clone(),
+                        can_answer,
                     }
                 })
                 .collect();
@@ -900,6 +940,9 @@ impl AppState {
                         h,
                         1.0,
                     );
+                    if matches!(slot.kind, HtmlOverlayKind::HtmlFigure(_)) {
+                        mcp_app_desktop::sync_figure_state(key, &answers, can_answer);
+                    }
                 }
             }
         }
@@ -1303,5 +1346,30 @@ mod tests {
             .find(|row| row.role == patterm_protocol::conversation::Role::User)
             .map(|row| row.text.clone());
         assert_eq!(last_user.as_deref(), Some("Apply filter 30d"));
+
+        // Live sends stay pending until `on_agent_send_failed` / `on_agent_send_reply`,
+        // and a failed send is omitted from `figure_answers()`.
+        s.conn = ConnState::Live;
+        assert!(s.mcp_app_stage_message("slot_1", "Answer to q_live: Yes (yes)".into(), Some(42),));
+        let confirm = s.mcp_app_message_confirmation("slot_1").expect("live staged");
+        assert!(s.mcp_app_confirm_message(confirm.token));
+        let in_flight_id = s
+            .figures
+            .inner
+            .borrow()
+            .in_flight_answers
+            .keys()
+            .next()
+            .cloned()
+            .expect("live answer tracked until send reply");
+        s.on_agent_send_failed(&in_flight_id, "agent failed to wake".into());
+        assert!(
+            s.figures.inner.borrow().in_flight_answers.is_empty(),
+            "failed send settles in-flight answer"
+        );
+        assert!(
+            !s.figure_answers().contains_key("q_live"),
+            "failed answer is excluded from figure_answers"
+        );
     }
 }

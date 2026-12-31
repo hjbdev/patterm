@@ -599,6 +599,60 @@ pub async fn upload_abort(app: &App, caller: &PeerCaller, params: Value) -> AppR
     Ok(Value::Null)
 }
 
+/// Maximum raw video bytes per `client.figure_video.chunk` frame (base64
+/// stays well under `MAX_FRAME_BYTES` = 16 MiB).
+pub const MAX_VIDEO_RELAY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct FigureVideoChunkRequest {
+    sha256: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+/// `client.figure_video.chunk {sha256, offset?, max_bytes?}`: reads one
+/// bounded chunk of a stored figure video, preserving its MIME type and total
+/// byte length so paired hosts can stream up to `MAX_VIDEO_BYTES` without
+/// hitting JSON-only `client.api` or the 16 MiB frame ceiling.
+pub async fn figure_video_chunk(app: &App, params: Value) -> AppResult<Value> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+    let request: FigureVideoChunkRequest = parse(params)?;
+    let (mut file, mime, total_bytes) = app
+        .figures
+        .videos
+        .locate(&request.sha256)
+        .await
+        .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, "This video is no longer stored"))?;
+    if request.offset > total_bytes {
+        return Err(bad_request("offset exceeds video length"));
+    }
+    let want = request
+        .max_bytes
+        .unwrap_or(MAX_VIDEO_RELAY_CHUNK_BYTES)
+        .clamp(1, MAX_VIDEO_RELAY_CHUNK_BYTES);
+    file.seek(std::io::SeekFrom::Start(request.offset))
+        .await
+        .map_err(|_| AppError::http(StatusCode::INTERNAL_SERVER_ERROR, "Could not read video"))?;
+    let mut buffer = Vec::with_capacity(want.min((total_bytes - request.offset) as usize));
+    let mut limited = file.take(want as u64);
+    limited
+        .read_to_end(&mut buffer)
+        .await
+        .map_err(|_| AppError::http(StatusCode::INTERNAL_SERVER_ERROR, "Could not read video"))?;
+    let next_offset = request.offset + buffer.len() as u64;
+    let eof = next_offset >= total_bytes || buffer.is_empty();
+    Ok(json!({
+        "mime": mime,
+        "totalBytes": total_bytes,
+        "offset": request.offset,
+        "eof": eof,
+        "data": base64::engine::general_purpose::STANDARD.encode(&buffer),
+    }))
+}
+
 /// `bots.read`: who this host's turned-on bots are and where they work.
 /// Their instructions stay here.
 pub async fn bots(app: &App) -> AppResult<Value> {
@@ -1225,5 +1279,58 @@ mod tests {
 
         server_a.abort();
         server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn figure_video_chunk_streams_exact_bytes_and_mime() {
+        let (dir, app) = test_app().await;
+        // Minimal valid MP4 header (`ftypisom`) followed by multi-chunk payload.
+        let mut video_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2".to_vec();
+        video_bytes.extend((0..5000u32).map(|i| (i % 251) as u8));
+        let source = dir.path().join("clip.mp4");
+        std::fs::write(&source, &video_bytes).expect("write clip");
+        let stored = app
+            .figures
+            .videos
+            .from_file(&source, |_| true)
+            .await
+            .expect("store video");
+        assert_eq!(stored.mime, "video/mp4");
+
+        let mut received = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let reply = figure_video_chunk(
+                &app,
+                json!({ "sha256": stored.sha256, "offset": offset, "max_bytes": 1024 }),
+            )
+            .await
+            .expect("chunk");
+            assert_eq!(reply["mime"], "video/mp4");
+            assert_eq!(reply["totalBytes"], video_bytes.len() as u64);
+            assert_eq!(reply["offset"], offset);
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(reply["data"].as_str().expect("base64").as_bytes())
+                .expect("decode");
+            offset += chunk.len() as u64;
+            received.extend_from_slice(&chunk);
+            if reply["eof"].as_bool() == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(received, video_bytes);
+
+        let err = figure_video_chunk(
+            &app,
+            json!({ "sha256": stored.sha256, "offset": video_bytes.len() as u64 + 1 }),
+        )
+        .await
+        .expect_err("out-of-range offset");
+        assert_eq!(err.status_code().as_u16(), 400);
+
+        let missing = figure_video_chunk(&app, json!({ "sha256": "0".repeat(64) }))
+            .await
+            .expect_err("missing video");
+        assert_eq!(missing.status_code().as_u16(), 404);
     }
 }

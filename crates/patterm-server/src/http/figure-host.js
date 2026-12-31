@@ -182,6 +182,11 @@ export function mountHtmlFigure(container, doc, options = {}) {
     },
     updateState(nextAnswers, nextCanAnswer) {
       if (nextAnswers && typeof nextAnswers === 'object') {
+        for (const key of Object.keys(answers)) {
+          if (!Object.prototype.hasOwnProperty.call(nextAnswers, key)) {
+            delete answers[key];
+          }
+        }
         Object.assign(answers, nextAnswers);
       }
       if (typeof nextCanAnswer === 'boolean') canAnswer = nextCanAnswer;
@@ -273,11 +278,24 @@ async function bootStandalone() {
   }
   const nativeMessageWaiters = new Map();
   let nextNativeMessageToken = 1;
+  let pendingFigureState = null;
+  let mounted = null;
   window.__pattermNativeResolveMessage = (token, accepted) => {
     const resolve = nativeMessageWaiters.get(token);
     if (resolve) {
       nativeMessageWaiters.delete(token);
       resolve(Boolean(accepted));
+    }
+  };
+  window.__pattermNativeSetFigureState = (nextAnswers, nextCanAnswer) => {
+    const state = {
+      answers: nextAnswers && typeof nextAnswers === 'object' ? nextAnswers : {},
+      canAnswer: Boolean(nextCanAnswer),
+    };
+    if (mounted) {
+      mounted.updateState(state.answers, state.canAnswer);
+    } else {
+      pendingFigureState = state;
     }
   };
 
@@ -327,13 +345,21 @@ async function bootStandalone() {
 
   let fullscreen = false;
   let sourceOpen = false;
-  let mounted = null;
+  let lastStageHeight =
+    !embed && doc.height && Number.isFinite(Number(doc.height))
+      ? Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Number(doc.height)))
+      : null;
 
   function applyFullscreen(next) {
     fullscreen = next;
     if (!embed) {
       mainEl.classList.toggle('fullscreen', fullscreen);
       btnFullscreen.textContent = fullscreen ? 'Exit fullscreen' : 'Fullscreen';
+      if (fullscreen) {
+        stage.style.height = '';
+      } else if (lastStageHeight !== null) {
+        stage.style.height = `${lastStageHeight}px`;
+      }
     }
   }
 
@@ -361,21 +387,29 @@ async function bootStandalone() {
   });
   btnFullscreen.addEventListener('click', () => applyFullscreen(!fullscreen));
 
-  if (!embed && doc.height && Number.isFinite(Number(doc.height))) {
-    stage.style.height = `${Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Number(doc.height)))}px`;
+  if (!embed && lastStageHeight !== null) {
+    stage.style.height = `${lastStageHeight}px`;
   }
+
+  const initialAnswers = pendingFigureState ? pendingFigureState.answers : {};
+  const initialCanAnswer = pendingFigureState ? pendingFigureState.canAnswer : !embed;
+  pendingFigureState = null;
 
   mounted = mountHtmlFigure(stage, doc, {
     host,
-    canAnswer: true,
+    answers: initialAnswers,
+    canAnswer: initialCanAnswer,
     onSizeChanged(height) {
       const bridge = nativeBridge();
       if (embed && bridge && typeof bridge.onSizeChanged === 'function') {
         bridge.onSizeChanged(height);
       } else if (embed) {
         pendingAndroidHeight = height;
-      } else if (!fullscreen && !embed) {
-        stage.style.height = `${height}px`;
+      } else if (!embed) {
+        lastStageHeight = height;
+        if (!fullscreen) {
+          stage.style.height = `${height}px`;
+        }
       }
     },
     onOpenLink(url) {

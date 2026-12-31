@@ -93,6 +93,8 @@ internal class McpAppOverlay(
         val webView: WebView,
         var bridgePort: WebMessagePort? = null,
         var isFullscreen: Boolean = false,
+        var answersJson: String = "{}",
+        var canAnswer: Boolean = false,
         var destroyed: Boolean = false,
         var finalizeDestroy: Runnable? = null,
     )
@@ -241,6 +243,8 @@ internal class McpAppOverlay(
             val sha = s.optString("sha256")
             val url = s.optString("url")
             val fullscreen = s.optBoolean("fullscreen", false)
+            val answersJson = s.optJSONObject("answers")?.toString() ?: "{}"
+            val canAnswer = s.optBoolean("canAnswer", false)
             val rectArr = s.optJSONArray("rect") ?: continue
             if (rectArr.length() != 4) continue
 
@@ -252,9 +256,16 @@ internal class McpAppOverlay(
             }
             if (entry == null) {
                 if (!isAllowedAppUrl(url)) continue
-                entry = createSlot(key, sha, url)
+                entry = createSlot(key, sha, url, answersJson, canAnswer)
                 mounted[key] = entry
                 layer.addView(entry.webView)
+            } else if (entry.answersJson != answersJson || entry.canAnswer != canAnswer) {
+                entry.answersJson = answersJson
+                entry.canAnswer = canAnswer
+                entry.webView.evaluateJavascript(
+                    "window.__pattermNativeSetFigureState && window.__pattermNativeSetFigureState(${entry.answersJson}, ${entry.canAnswer});",
+                    null,
+                )
             }
 
             if (fullscreen) {
@@ -297,7 +308,13 @@ internal class McpAppOverlay(
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createSlot(slotKey: String, sha256: String, url: String): MountedSlot {
+    private fun createSlot(
+        slotKey: String,
+        sha256: String,
+        url: String,
+        answersJson: String,
+        canAnswer: Boolean,
+    ): MountedSlot {
         // Scope the saved session cookie strictly to Patterm's own origin.
         val cookie = SessionStore.loadCookie(serverOrigin)
         if (!cookie.isNullOrBlank()) {
@@ -324,7 +341,13 @@ internal class McpAppOverlay(
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
         }
 
-        val slot = MountedSlot(sha256, url, wv)
+        val slot = MountedSlot(
+            sha256 = sha256,
+            allowedUrl = url,
+            webView = wv,
+            answersJson = answersJson,
+            canAnswer = canAnswer,
+        )
 
         // Never use `addJavascriptInterface` (which injects into all frames,
         // including the untrusted sandboxed `about:srcdoc` guest). Instead,
@@ -392,6 +415,10 @@ internal class McpAppOverlay(
         view.postWebMessage(
             WebMessage(nonce, arrayOf(pagePort)),
             Uri.parse(serverOrigin),
+        )
+        view.evaluateJavascript(
+            "window.__pattermNativeSetFigureState && window.__pattermNativeSetFigureState(${slot.answersJson}, ${slot.canAnswer});",
+            null,
         )
     }
 

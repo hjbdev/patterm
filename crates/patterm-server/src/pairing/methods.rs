@@ -40,6 +40,7 @@ pub async fn dispatch(
         "client.upload.chunk" => crate::relay::serve::upload_chunk(app, caller, params).await,
         "client.upload.finish" => crate::relay::serve::upload_finish(app, caller, params).await,
         "client.upload.abort" => crate::relay::serve::upload_abort(app, caller, params).await,
+        "client.figure_video.chunk" => crate::relay::serve::figure_video_chunk(app, params).await,
         "client.conversation" => crate::relay::serve::conversation(app, caller, params).await,
         "workbench.read" => crate::relay::workbench::serve_read(app, params).await,
         "bots.read" => crate::relay::serve::bots(app).await,
