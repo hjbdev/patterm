@@ -243,6 +243,17 @@ impl NetClient {
         &self.server_url
     }
 
+    pub fn session_cookie(&self) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner.session_cookie()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
     pub fn block_writes(&self, blocked: bool) {
         self.blocked.store(blocked, Ordering::Release);
     }

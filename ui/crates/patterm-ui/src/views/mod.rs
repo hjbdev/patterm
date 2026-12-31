@@ -173,6 +173,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
 
+    if !cfg!(any(target_arch = "wasm32", target_os = "android"))
+        && s.tab == Tab::Conversation
+        && let Some((fs_key, fs_fig)) = s.mcp_app_fullscreen_entry()
+    {
+        layer.push(figures::desktop_mcp_app_fullscreen_layer(s, &fs_key, &fs_fig));
+    }
+
     if s.show_waiting_notice() {
         // A connection notice is never a modal. Keep navigation, scrolling,
         // text selection and draft editing on the existing workspace.
@@ -6100,6 +6107,107 @@ module.exports = {
             find_live(&rt, "html_tool:canvas").is_none(),
             "HTML is never drawn in Rune"
         );
+    }
+
+    #[test]
+    fn mcp_app_figures_render_automatically_and_by_token_without_duplicating() {
+        use crate::state::types::{ChatRow, FigureKind, FigureStoredRef};
+        use patterm_protocol::conversation::{MessageKind, Role};
+
+        let sha = "a".repeat(64);
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:8787".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = crate::state::ConnState::Live;
+        state.messages = vec![
+            ChatRow {
+                id: "exec_app".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Tool,
+                title: Some("Run tools".into()),
+                tool_target: Some("charts: show_chart".into()),
+                execute_figures: vec![FigureStoredRef {
+                    id: "app_rev".into(),
+                    sha256: sha.clone(),
+                    kind: FigureKind::McpApp,
+                }],
+                ..ChatRow::default()
+            },
+            ChatRow {
+                id: "reply_auto".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Text,
+                text: "Revenue is up 12% this week.".into(),
+                ..ChatRow::default()
+            },
+        ];
+
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "mcp-app-app_rev").is_some(),
+            "unplaced MCP App figure renders automatically below its tool group"
+        );
+
+        // Deliver the stored MCP App payload and verify native summary card + Source toggle.
+        rt.update(|s, _| {
+            s.figures_on_reply(
+                "figure:1:1",
+                true,
+                Some(serde_json::json!({
+                    "sha256": sha,
+                    "serverId": "srv_charts",
+                    "serverName": "charts",
+                    "toolName": "show_chart",
+                    "toolDescription": "Interactive revenue chart",
+                    "title": "charts: show_chart",
+                    "resourceUri": "ui://charts/revenue",
+                    "toolInput": { "range": "7d" },
+                    "toolResult": { "content": [{ "type": "text", "text": "Revenue up 12%" }] },
+                    "html": "<!doctype html><html><body><h1>Revenue</h1></body></html>",
+                    "csp": {},
+                    "permissions": {},
+                    "prefersBorder": true,
+                    "createdAt": "2026-12-30T00:00:00Z"
+                })),
+                None,
+            );
+        });
+        settle(&mut rt);
+        let card = find_live(&rt, "mcp-app-app_rev:native-summary").expect("native summary card");
+        assert!(card.rect[2] > 0.0 && card.rect[3] > 0.0);
+        assert!(card.rect[0] >= 0.0 && card.rect[0] + card.rect[2] <= 1280.0);
+
+        // Placing `[patterm_figure:app_rev]` moves the card inline under the
+        // reply with the same stable `mcp-app-app_rev` key and suppresses any
+        // automatic duplicate.
+        let auto_y = card.rect[1];
+        rt.update(|s, _| {
+            s.messages[1].text = "Here is the chart:\n\n[patterm_figure:app_rev]".into();
+        });
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "reply-figures-reply_auto").is_some(),
+            "explicit token renders reply figure container"
+        );
+        let placed_card =
+            find_live(&rt, "mcp-app-app_rev:native-summary").expect("placed MCP App card");
+        assert!(
+            placed_card.rect[1] > auto_y,
+            "placed MCP App moved below the reply text without duplicating"
+        );
+
+        // Mobile viewport bounds check (`390x844`).
+        let mut mobile_rt =
+            Runtime::new(rt.state, super::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut mobile_rt);
+        let mobile_card =
+            find_live(&mobile_rt, "mcp-app-app_rev:native-summary").expect("mobile card");
+        assert!(mobile_card.rect[0] >= 0.0 && mobile_card.rect[0] + mobile_card.rect[2] <= 390.0);
     }
 
     #[test]

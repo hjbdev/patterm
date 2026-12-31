@@ -818,10 +818,15 @@ fn parse_execute_figure_refs(entries: &[Value]) -> Vec<super::types::FigureStore
         else {
             continue;
         };
+        let kind = match object.get("kind").and_then(Value::as_str) {
+            Some("native") => super::types::FigureKind::Native,
+            Some("mcp_app") => super::types::FigureKind::McpApp,
+            _ => super::types::FigureKind::LegacyHtml,
+        };
         out.push(super::types::FigureStoredRef {
             id: id.to_owned(),
             sha256: sha256.to_owned(),
-            native: object.get("kind").and_then(Value::as_str) == Some("native"),
+            kind,
         });
     }
     out

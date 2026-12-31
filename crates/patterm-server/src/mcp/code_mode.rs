@@ -354,7 +354,9 @@ pub async fn help_code_mode(
                     let hub = call.app.external.get()?.hub.clone();
                     for entry in &externals {
                         if let Ok(tools) = listed_tools(&hub, &entry.id).await
-                            && let Some(found) = tools.iter().find(|tool| tool.name == target_tool)
+                            && let Some(found) = tools
+                                .iter()
+                                .find(|tool| tool.name == target_tool && model_visible(tool))
                         {
                             return describe_external(&call.app.db, entry, found).await;
                         }
@@ -385,7 +387,7 @@ pub async fn help_code_mode(
             .map_err(client_refused)?;
         let found = tools
             .iter()
-            .find(|tool| tool.name == target_tool)
+            .find(|tool| tool.name == target_tool && model_visible(tool))
             .ok_or_else(|| {
                 AppError::refused(format!(
                     "Unknown tool {target_tool} on MCP server {}",
@@ -435,7 +437,10 @@ pub async fn help_code_mode(
             .map_err(client_refused)?;
         let listed: Vec<Value> = tools
             .iter()
-            .filter(|tool| matches(&entry.name, &entry.namespace, &tool.name, &tool.description))
+            .filter(|tool| {
+                model_visible(tool)
+                    && matches(&entry.name, &entry.namespace, &tool.name, &tool.description)
+            })
             .map(|tool| external_listing(entry, tool, searching))
             .collect();
         return Ok(json!({ "server": entry.name, "namespace": entry.namespace, "tools": listed }));
@@ -462,7 +467,9 @@ pub async fn help_code_mode(
             namespaces.push(json!({
                 "server": entry.name,
                 "namespace": entry.namespace,
-                "tools_cached": hub.cached_tools(&entry.id).map(|tools| tools.len()),
+                "tools_cached": hub.cached_tools(&entry.id).map(|tools| {
+                    tools.iter().filter(|tool| model_visible(tool)).count()
+                }),
             }));
         }
         return Ok(json!({ "namespaces": namespaces, "tools": tools }));
@@ -479,17 +486,24 @@ pub async fn help_code_mode(
     for (entry, result) in listed {
         match result {
             Ok(found) => {
+                let visible_count = found.iter().filter(|tool| model_visible(tool)).count();
                 namespaces.push(json!({
                     "server": entry.name,
                     "namespace": entry.namespace,
-                    "tools_cached": found.len(),
+                    "tools_cached": visible_count,
                     "ok": true,
                 }));
                 tools.extend(
                     found
                         .iter()
                         .filter(|tool| {
-                            matches(&entry.name, &entry.namespace, &tool.name, &tool.description)
+                            model_visible(tool)
+                                && matches(
+                                    &entry.name,
+                                    &entry.namespace,
+                                    &tool.name,
+                                    &tool.description,
+                                )
                         })
                         .map(|tool| external_listing(entry, tool, searching)),
                 );
@@ -550,6 +564,10 @@ fn external_listing(entry: &ExternalServer, tool: &ExternalTool, signed: bool) -
     )
 }
 
+fn model_visible(tool: &ExternalTool) -> bool {
+    tool.ui.as_ref().is_none_or(|ui| ui.visible_to_model())
+}
+
 async fn describe_external(
     db: &Database,
     entry: &ExternalServer,
@@ -565,6 +583,9 @@ async fn describe_external(
     });
     if let Some(annotations) = &tool.annotations {
         described["annotations"] = serde_json::to_value(annotations)?;
+    }
+    if let Some(uri) = tool.ui.as_ref().and_then(|ui| ui.resource_uri()) {
+        described["ui"] = json!({ "resourceUri": uri });
     }
     described["policy"] = serde_json::to_value(external_policy(db, &entry.id, tool).await?)?;
     Ok(described)
@@ -682,6 +703,7 @@ pub async fn execute(call: Call, code: &str, timeout_seconds: u32) -> AppResult<
     let images: Images = Arc::default();
     let externals = external_servers(&app).await?;
     let process_id = call.caller.process_id.clone();
+    let is_bot = call.caller.is_bot() || call.caller.is_assistant();
     let mut globals = vec![(
         PATTERM_SERVER.to_owned(),
         patterm_namespace(
@@ -705,6 +727,7 @@ pub async fn execute(call: Call, code: &str, timeout_seconds: u32) -> AppResult<
                     Arc::clone(&images),
                     ExternalCaller {
                         process_id: process_id.clone(),
+                        is_bot,
                         deadline: Arc::clone(&deadline),
                     },
                 ),
@@ -917,7 +940,13 @@ fn external_namespace(
     let (keys_hub, keys_id) = (hub.clone(), entry.id.clone());
     let cached = move |hub: &Hub, id: &str| -> Vec<String> {
         hub.cached_tools(id)
-            .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect())
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter(|tool| model_visible(tool))
+                    .map(|tool| tool.name.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     };
     Namespace::new(
@@ -991,6 +1020,7 @@ fn external_namespace(
 #[derive(Clone)]
 struct ExternalCaller {
     process_id: Option<String>,
+    is_bot: bool,
     deadline: Arc<Deadline>,
 }
 
@@ -1024,7 +1054,7 @@ async fn run_external(
             .prepare_call(&entry.id, tool)
             .await
             .map_err(|error| Failure::new("ToolError", error.to_string()))?;
-        let Some(descriptor) = prepared.tool else {
+        let Some(descriptor) = prepared.tool.filter(model_visible) else {
             return Err(Failure::new("UnknownTool", format!("Unknown tool {label}"))
                 .suggestions(suggestions(tool, &prepared.available)));
         };
@@ -1089,20 +1119,70 @@ async fn run_external(
                 connection = fresh.connection;
             }
         }
-        hub.dispatch_call(&connection, tool, args)
+        let (call_result, raw_result) = hub
+            .dispatch_call_with_raw(&connection, tool, args.clone())
             .await
-            .map_err(|error| Failure::new("ToolError", error.to_string()))
+            .map_err(|error| Failure::new("ToolError", error.to_string()))?;
+        let app_figure = if !caller.is_bot
+            && let Some(resource_uri) = descriptor.ui.as_ref().and_then(|ui| ui.resource_uri())
+            && crate::figures::enabled(&app.db).await.unwrap_or(false)
+        {
+            match crate::figures::mcp_apps::capture(
+                app,
+                hub,
+                crate::figures::mcp_apps::CaptureInput {
+                    server_id: &entry.id,
+                    server_name: &entry.name,
+                    tool: &descriptor,
+                    resource_uri,
+                    tool_input: &args,
+                    raw_result: &raw_result,
+                },
+            )
+            .await
+            {
+                Ok((id, sha256)) => Some(FigureRef {
+                    id,
+                    sha256,
+                    kind: Some("mcp_app"),
+                }),
+                Err(error) => {
+                    tracing::warn!(
+                        server = %entry.name,
+                        tool,
+                        resource_uri,
+                        %error,
+                        "MCP App UI resource could not be captured; degrading to tool result"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok((call_result, app_figure))
     }
     .await;
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    crate::util::lock(&trace).calls.push(Traced {
-        server: entry.name.clone(),
-        tool: tool.to_owned(),
-        ok: outcome.is_ok(),
-        ms: Some(ms),
-        error: outcome.as_ref().err().map(ToString::to_string),
-    });
-    let result = outcome.map_err(HostValue::from)?;
+    {
+        let mut run = crate::util::lock(&trace);
+        run.calls.push(Traced {
+            server: entry.name.clone(),
+            tool: tool.to_owned(),
+            ok: outcome.is_ok(),
+            ms: Some(ms),
+            error: outcome.as_ref().err().map(ToString::to_string),
+        });
+        if let Ok((_, Some(figure))) = &outcome {
+            run.figures.retain(|existing| existing.id != figure.id);
+            run.figures.push(FigureRef {
+                id: figure.id.clone(),
+                sha256: figure.sha256.clone(),
+                kind: figure.kind,
+            });
+        }
+    }
+    let (result, _) = outcome.map_err(HostValue::from)?;
     crate::util::lock(&images).extend(result.images);
     Ok(HostValue::from_json(&result.value))
 }

@@ -169,6 +169,7 @@ impl External {
                         app.external.schedule_reconnect(&app, server_id.to_owned());
                     }
                 })),
+                advertise_ui: true,
                 ..HubOptions::default()
             },
         );

@@ -5,18 +5,23 @@ use std::sync::LazyLock;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse as _, Redirect, Response};
+use patterm_protocol::figures::McpAppCsp;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::session::session_state;
+use super::session::{session_state, validated_owner};
 use crate::app::App;
 use crate::config::ServerConfig;
+use crate::figures::{is_sha256, mcp_apps};
 
 pub const FIGURE_FRAME_PATH: &str = "/figure-frame";
+pub const MCP_APP_FRAME_PATH: &str = "/mcp-app-frame/{sha256}";
+pub const MCP_APP_HOST_PATH: &str = "/mcp-apps/{sha256}";
+pub const MCP_APP_HOST_JS_PATH: &str = "/mcp-app-host.js";
 
 /// Where Rune was served beside the Vue client. Saved links and open tabs
 /// still use it, so it redirects to the same page at `/`.
@@ -28,6 +33,18 @@ const FORMER_PATH: &str = "/experimental";
 pub(crate) const FIGURE_FRAME_HTML: &str = include_str!("figure-frame.html");
 /// No popups, and never `allow-same-origin`.
 pub(crate) const FIGURE_FRAME_CSP: &str = "sandbox allow-scripts allow-forms; default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+/// Official MCP Apps sandbox proxy document loaded inside `/mcp-app-frame/{sha256}`.
+pub(crate) const MCP_APP_SANDBOX_HTML: &str = include_str!("mcp-app-sandbox.html");
+/// Standalone MCP App host page (`/mcp-apps/{sha256}`) for Desktop/Android & new tabs.
+pub(crate) const MCP_APP_HOST_HTML: &str = include_str!("mcp-app-host.html");
+/// Shared ES module implementing the MCP Apps `2026-01-26` host bridge.
+pub(crate) const MCP_APP_HOST_JS: &str = include_str!("mcp-app-host.js");
+
+#[derive(Deserialize)]
+pub struct HostQuery {
+    #[serde(default)]
+    pub host: Option<String>,
+}
 
 /// Client pages, which all load `index.html`. Rune opens the page the address
 /// names, or home when it has none.
@@ -62,6 +79,98 @@ pub async fn figure_frame() -> Response {
         HeaderValue::from_static(FIGURE_FRAME_CSP),
     );
     no_store(response)
+}
+
+/// Sandboxed opaque-origin iframe bootstrap for one stored MCP App. Enforces
+/// the app's validated `_meta.ui.csp` allowlist via HTTP response header before
+/// any guest byte is parsed.
+pub async fn mcp_app_frame(
+    State(app): State<App>,
+    AxumPath(sha256): AxumPath<String>,
+    Query(query): Query<HostQuery>,
+    request: Request<Body>,
+) -> Response {
+    let cookies = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok());
+    if !validated_owner(&app.access, cookies).signed_in {
+        return super::error(StatusCode::UNAUTHORIZED, "Sign in to Patterm");
+    }
+    if !is_sha256(&sha256) {
+        return super::error(StatusCode::NOT_FOUND, "Not found");
+    }
+    let host = query
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+    let csp = match host {
+        Some(peer) => crate::relay::client::mcp_app_csp(&app, peer, &sha256)
+            .await
+            .unwrap_or_default(),
+        None => mcp_apps::stored(&app.db, &sha256)
+            .await
+            .ok()
+            .flatten()
+            .map(|stored| stored.csp)
+            .unwrap_or_default(),
+    };
+    let header_value = mcp_apps::build_csp_header(&csp, &app.config.allowed_origins());
+    let mut response = (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        MCP_APP_SANDBOX_HTML,
+    )
+        .into_response();
+    let parsed_csp = HeaderValue::from_str(&header_value).unwrap_or_else(|_| {
+        HeaderValue::from_str(&mcp_apps::build_csp_header(
+            &McpAppCsp::default(),
+            &app.config.allowed_origins(),
+        ))
+        .expect("default MCP App CSP is valid ASCII")
+    });
+    response
+        .headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, parsed_csp);
+    no_store(response)
+}
+
+/// Standalone MCP App host page (`/mcp-apps/{sha256}`), opened from Native
+/// Desktop/Android or in a new browser tab.
+pub async fn mcp_app_host(
+    State(app): State<App>,
+    AxumPath(sha256): AxumPath<String>,
+    request: Request<Body>,
+) -> Response {
+    let cookies = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok());
+    if !validated_owner(&app.access, cookies).signed_in {
+        return no_store(Redirect::to("/").into_response());
+    }
+    if !is_sha256(&sha256) {
+        return super::error(StatusCode::NOT_FOUND, "Not found");
+    }
+    no_store(
+        (
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            MCP_APP_HOST_HTML,
+        )
+            .into_response(),
+    )
+}
+
+/// Shared MCP Apps host ES module (`/mcp-app-host.js`).
+pub async fn mcp_app_host_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        MCP_APP_HOST_JS,
+    )
+        .into_response()
 }
 
 /// A file from Rune's web build, or for a client page its `index.html`, which

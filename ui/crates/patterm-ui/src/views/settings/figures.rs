@@ -32,7 +32,7 @@ pub(super) fn figure_sections(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit
         settings_row(
             "Figures in replies",
             Some(
-                "Turning this off removes figure_render and its template tools from agents. Figures already in conversations still show."
+                "Shows native Rune figures (figure_render) and sandboxed HTML MCP Apps from external MCP servers in agent replies. Turning this off removes figure tools and stops capturing new MCP Apps; figures already in conversations still show."
                     .into(),
             ),
             toggle,

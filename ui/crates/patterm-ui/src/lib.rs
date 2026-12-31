@@ -15,6 +15,9 @@ pub mod ds;
 pub mod figure;
 pub mod fonts;
 pub mod history;
+pub mod mcp_app_android;
+pub mod mcp_app_desktop;
+pub mod mcp_app_web;
 pub mod motion;
 pub mod net;
 pub mod state;
@@ -629,6 +632,8 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
             crate::state::attachment_preview::set_waker(waker.clone());
             crate::state::settings::notifications::set_waker(waker.clone());
             s.figures.set_waker(waker.clone());
+            crate::mcp_app_desktop::set_waker(waker.clone());
+            crate::mcp_app_android::set_waker(waker.clone());
             s.figure.set_waker(waker);
         }),
         poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),
@@ -712,6 +717,9 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.context.mobile_sheet_open {
             s.context.mobile_sheet_open = false;
+            return true;
+        }
+        if !s.has_blocking_modal() && s.mcp_app_close_fullscreen() {
             return true;
         }
         if !s.has_blocking_modal() && s.gallery.selected.take().is_some() {
@@ -908,6 +916,28 @@ pub fn start() {
     history::on_paste(move || {
         paste_handle.update(|st, _| st.paste_begins());
     });
+    let app_size_handle = handle.clone();
+    let app_mode_handle = handle.clone();
+    let app_msg_handle = handle.clone();
+    mcp_app_web::install(
+        move |key, height| {
+            app_size_handle.update(move |st, _| {
+                st.mcp_app_set_height(&key, height);
+            });
+        },
+        move |key, fullscreen| {
+            app_mode_handle.update(move |st, _| {
+                st.mcp_app_set_fullscreen(&key, fullscreen);
+            });
+        },
+        move |key, text, web_token| {
+            app_msg_handle.update(move |st, _| {
+                if !st.mcp_app_stage_message(&key, text, Some(web_token)) {
+                    mcp_app_web::resolve_message(web_token, false);
+                }
+            });
+        },
+    );
     wire_live_network(handle);
     app.run();
 }
