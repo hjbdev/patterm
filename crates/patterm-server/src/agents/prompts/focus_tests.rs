@@ -4218,15 +4218,25 @@ async fn subagent_inherits_orchestrator_user_context_and_parent_can_approve_non_
         )
         .await
         .expect("enable on");
-    let mut on_snap = sub_snap.clone();
+    let mut on_perm = push_perm.clone();
+    on_perm.id = "perm_sub_push_on".into();
+    let mut on_base_snap = sub_snap.clone();
+    on_base_snap.permissions = vec![on_perm];
+    script
+        .session_snapshots
+        .lock()
+        .expect("snapshots")
+        .insert("session_sub".into(), on_base_snap.clone());
+
+    let mut on_snap = on_base_snap.clone();
     app.agents
         .apply_auto_broker(&app, "process_sub", "session_sub", &mut on_snap)
         .await;
-    let esc_row = wait_for_decision(&app, "perm_sub_push").await;
+    let esc_row = wait_for_decision(&app, "perm_sub_push_on").await;
     assert_eq!(esc_row.decision, "escalated");
 
     // Re-apply broker once settled to obtain the broker-annotated permission card.
-    let mut escalated_snap = sub_snap.clone();
+    let mut escalated_snap = on_base_snap;
     app.agents
         .apply_auto_broker(&app, "process_sub", "session_sub", &mut escalated_snap)
         .await;
