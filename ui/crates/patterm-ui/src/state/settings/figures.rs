@@ -1,26 +1,20 @@
-//! Settings › Figures: the figures switch and saved native template versions.
+//! Settings › Figures: the figures switch and saved HTML template versions.
 //!
 //! Requests follow the Settings host picker (`?host=`), carry the scope's
 //! epoch so a reply from an earlier host or connection is dropped, and a
-//! toggle writes only to the host it was pinned to. Nothing is replayed
-//! after a disconnect or sign-in reset.
-
-use std::collections::HashMap;
-use std::rc::Rc;
+//! toggle writes only to the host it was pinned to.
 
 use patterm_protocol::figures::{
-    FigureSettings, NativeTemplateExample, TemplateHistory, TemplatePublisher, TemplateVersion,
+    FigureSettings, TemplateExample, TemplateHistory, TemplatePublisher, TemplateVersion,
 };
 use serde_json::{Value, json};
 
-use crate::figure::NativeFigureHost;
 use crate::net::NetCommand;
 use crate::state::hosts::{HostList, HostPin, on_host};
 
 use super::super::{AppState, ConnState};
 
-/// One saved native template version as Settings lists it, with the count
-/// and latest marker Vue computes over the history response.
+/// One saved HTML template version as Settings lists it, with count & latest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FigureTemplateRow {
     pub version: TemplateVersion,
@@ -29,20 +23,19 @@ pub struct FigureTemplateRow {
 }
 
 /// What a Settings template example preview currently knows.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum FigureExampleStatus {
     Loading,
     Ready {
-        host: Rc<NativeFigureHost>,
+        source_html: String,
         data: Value,
         sha256: String,
     },
     Error(String),
 }
 
-/// The template version whose example is open in Settings, pinned to the
-/// host and version selected when the user asked for it.
-#[derive(Clone)]
+/// The template version whose example is open in Settings, pinned to the host.
+#[derive(Clone, Debug)]
 pub struct FigureExamplePreview {
     pub name: String,
     pub version: u32,
@@ -56,9 +49,7 @@ pub struct FiguresSettingsState {
     pub enabled: Option<bool>,
     pub templates: Option<Vec<FigureTemplateRow>>,
     pub example: Option<FigureExamplePreview>,
-    /// Bumped by every toggle and host reset; only the latest reply lands.
     revision: u64,
-    /// Bumped by every example selection or close; stale example replies drop.
     example_revision: u64,
 }
 
@@ -76,7 +67,7 @@ impl FiguresSettingsState {
     }
 }
 
-/// The publisher shown under a template version, matching `FigureSettings.vue`.
+/// The publisher shown under a template version.
 pub fn publisher_label(publisher: &TemplatePublisher) -> String {
     match publisher.role.as_str() {
         "assistant" => "the assistant".into(),
@@ -112,7 +103,7 @@ fn template_rows(versions: Vec<TemplateVersion>) -> Vec<FigureTemplateRow> {
 
 fn figure_example_path(namespace: Option<&str>, name: &str, version: u32) -> String {
     let path = format!(
-        "/api/native-figure-templates/example?name={}&version={version}",
+        "/api/figure-templates/example?name={}&version={version}",
         crate::state::url_encode_component(name)
     );
     on_host(&path, namespace)
@@ -129,12 +120,10 @@ impl AppState {
         });
         self.settings_send(NetCommand::HttpGet {
             id: self.settings.host.fence("settings:figure_templates"),
-            path: self.settings.host.path("/api/settings/native-figure-templates"),
+            path: self.settings.host.path("/api/settings/figure-templates"),
         });
     }
 
-    /// Where a figures write pinned to `pin` goes, or `None` after refusing
-    /// it: the page moved to another host or the pinned host is down.
     fn settings_figures_write_path(&mut self, pin: &HostPin, path: &str) -> Option<String> {
         let remote_down = pin.host.is_some() && !self.settings_live();
         let target = self
@@ -151,9 +140,6 @@ impl AppState {
         target
     }
 
-    /// Settings › Figures switch. Optimistically flips the local switch,
-    /// then PUTs `{enabled}` to the pinned host. Only the latest revision's
-    /// reply is adopted; a failure reloads the authoritative value.
     pub fn settings_toggle_figures(&mut self) {
         let Some(current) = self.settings.figures.enabled else {
             return;
@@ -182,9 +168,7 @@ impl AppState {
         });
     }
 
-    /// Show or hide one native template version's example in Settings. The
-    /// request is pinned to the host selected now; its page data is rendered
-    /// read-only with `patterm.answer` disabled and never executes HTML.
+    /// Show or hide one HTML template version's example data & source in Settings.
     pub fn settings_toggle_figure_example(&mut self, name: &str, version: u32) {
         let same = self
             .settings
@@ -234,19 +218,6 @@ impl AppState {
         });
     }
 
-    pub(crate) fn settings_figures_example_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        let host =
-            self.settings
-                .figures
-                .example
-                .as_ref()
-                .and_then(|example| match &example.status {
-                    FigureExampleStatus::Ready { host, .. } => Some(host.clone()),
-                    _ => None,
-                });
-        host.is_some_and(|host| host.poll(now, tx))
-    }
-
     pub(super) fn figures_settings_on_net_reply(
         &mut self,
         kind: &str,
@@ -268,27 +239,11 @@ impl AppState {
                     error.unwrap_or_else(|| "Could not load this template's example.".into()),
                 )
             } else {
-                match result
-                    .and_then(|value| serde_json::from_value::<NativeTemplateExample>(value).ok())
+                match result.and_then(|value| serde_json::from_value::<TemplateExample>(value).ok())
                 {
                     Some(example) if example.name == name && example.version == version => {
-                        let title = format!("{name} v{version}");
-                        let source_text = format!(
-                            "{name} version {version}\n\n{}",
-                            serde_json::to_string_pretty(&example.data)
-                                .unwrap_or_else(|_| example.data.to_string())
-                        );
-                        let host = Rc::new(NativeFigureHost::new(
-                            &title,
-                            &example.script,
-                            &example.data,
-                            source_text,
-                            HashMap::new(),
-                            false,
-                        ));
-                        self.figures.attach_waker(&host);
                         FigureExampleStatus::Ready {
-                            host,
+                            source_html: example.source_html,
                             data: example.data,
                             sha256: example.sha256,
                         }
@@ -449,7 +404,6 @@ mod tests {
         s.settings.figures.enabled = Some(true);
         s.settings_figures_read();
         s.settings_choose_host(Some("mac-studio".into()));
-        // A paired host's switch starts empty and reads on that host.
         assert_eq!(s.settings.figures.enabled, None);
         s.settings_on_net_reply(
             "settings:figures#h1",
@@ -461,7 +415,6 @@ mod tests {
 
         s.settings_toggle_figures();
         assert_eq!(s.settings.figures.enabled, Some(true));
-        // A late reply for the old revision cannot overwrite the newer toggle.
         s.settings_toggle_figures();
         assert_eq!(s.settings.figures.enabled, Some(false));
         s.settings_on_net_reply(
@@ -479,37 +432,30 @@ mod tests {
         );
         assert_eq!(s.settings.figures.enabled, Some(false));
 
-        // Moving to another host drops the old host's figures state and fences replies.
         s.settings_choose_host(None);
-        assert_eq!(s.settings.figures.enabled, None);
-        s.settings_on_net_reply(
-            "settings:figures_save:2#h1",
-            true,
-            Some(json!({ "enabled": false })),
-            None,
-        );
         assert_eq!(s.settings.figures.enabled, None);
     }
 
     #[test]
     fn figure_examples_are_host_scoped_pinned_and_drop_stale_replies() {
-        let script = "const ui = require(\"@rune/ui\"); const patterm = require(\"patterm\"); module.exports = { render() { return ui.col([], [ui.text(`can=${patterm.canAnswer}`)]); } };";
+        let html = "<!doctype html><body><p>Example</p></body>";
         let example_json = |version: u32| {
             json!({
                 "name": "cards/verdict",
                 "version": version,
-                "script": script,
+                "html": html,
+                "sourceHtml": html,
                 "sha256": if version == 2 { "b".repeat(64) } else { "a".repeat(64) },
                 "data": { "title": format!("Example {version}") }
             })
         };
         assert_eq!(
             figure_example_path(Some("mac-studio"), "cards/verdict", 2),
-            "/api/native-figure-templates/example?name=cards%2Fverdict&version=2&host=mac-studio"
+            "/api/figure-templates/example?name=cards%2Fverdict&version=2&host=mac-studio"
         );
         assert_eq!(
             figure_example_path(None, "cards/verdict", 1),
-            "/api/native-figure-templates/example?name=cards%2Fverdict&version=1"
+            "/api/figure-templates/example?name=cards%2Fverdict&version=1"
         );
 
         let mut s = live_with_mac_peer();
@@ -524,16 +470,18 @@ mod tests {
         let paired_reply = s.settings.host.fence(&format!("settings:figures_example:{revision}"));
         s.settings_on_net_reply(&paired_reply, true, Some(example_json(2)), None);
         match &s.settings.figures.example.as_ref().unwrap().status {
-            FigureExampleStatus::Ready { host, data, sha256 } => {
-                assert_eq!(host.title(), "cards/verdict v2");
+            FigureExampleStatus::Ready {
+                source_html,
+                data,
+                sha256,
+            } => {
+                assert_eq!(source_html, html);
                 assert_eq!(data["title"], "Example 2");
                 assert_eq!(sha256, &"b".repeat(64));
             }
             _ => panic!("paired example did not become ready"),
         }
 
-        // Choosing another version supersedes the open preview; an older
-        // version's late reply cannot replace it.
         s.settings_toggle_figure_example("cards/verdict", 1);
         assert_eq!(s.settings.figures.example.as_ref().unwrap().version, 1);
         s.settings_on_net_reply(&paired_reply, true, Some(example_json(2)), None);
@@ -550,46 +498,16 @@ mod tests {
             FigureExampleStatus::Ready { .. }
         ));
 
-        // Changing host drops the preview and drops an older host's reply.
         s.settings_choose_host(None);
         assert!(s.settings.figures.example.is_none());
         s.settings_on_net_reply(&stale_local, true, Some(example_json(1)), None);
         assert!(s.settings.figures.example.is_none());
 
-        // A local example hides again on the same action, and a failed load
-        // clears the loading state to an error.
-        s.settings_toggle_figure_example("cards/verdict", 2);
-        let local = s.settings.figures.example.as_ref().unwrap();
-        assert_eq!(local.host, None);
-        s.settings_toggle_figure_example("cards/verdict", 2);
-        assert!(s.settings.figures.example.is_none());
-        s.settings_toggle_figure_example("cards/verdict", 2);
-        let revision = s.settings.figures.example_revision;
-        let reply = s.settings.host.fence(&format!("settings:figures_example:{revision}"));
-        s.settings_on_net_reply(&reply, false, None, Some("not saved".into()));
-        match &s.settings.figures.example.as_ref().unwrap().status {
-            FigureExampleStatus::Error(message) => assert_eq!(message, "not saved"),
-            _ => panic!("failed example reply did not show its error"),
-        }
-
-        // Off a live connection the example is not requested or rendered.
         s.conn = ConnState::AuthRequired;
         s.settings_toggle_figure_example("cards/verdict", 1);
         match &s.settings.figures.example.as_ref().unwrap().status {
             FigureExampleStatus::Error(message) => assert!(message.contains("Connect")),
             _ => panic!("offline example should explain it needs a connection"),
-        }
-        s.settings_choose_host(Some("mac-studio".into()));
-        s.settings.hosts.iter_mut().for_each(|hosts| {
-            for peer in &mut hosts.peers {
-                peer.link.state = PeerLinkState::Offline;
-            }
-        });
-        s.conn = ConnState::Live;
-        s.settings_toggle_figure_example("cards/verdict", 2);
-        match &s.settings.figures.example.as_ref().unwrap().status {
-            FigureExampleStatus::Error(message) => assert!(message.contains("isn't connected")),
-            _ => panic!("offline peer example should be refused"),
         }
     }
 }

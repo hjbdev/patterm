@@ -68,7 +68,6 @@ use patterm_protocol::workbench::{WorkbenchPatch, WorkbenchRead};
 use rune::TextEdit;
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 
-use crate::figure::FigureHost;
 use crate::net::{NetClient, NetCommand, NetEvent, default_server_url};
 use crate::terminal::{Terminal, TerminalFeeds, TerminalGrid};
 
@@ -331,9 +330,8 @@ pub struct AppState {
     /// The changed-file tree, filters and open file.
     pub diff_review: diff::DiffReview,
 
-    pub figure: FigureHost,
-    /// Native Rune figures in transcripts and their sandboxed VMs.
-    pub figures: figures::NativeFiguresState,
+    /// HTML figures and MCP Apps in transcripts and their sandboxed overlays.
+    pub figures: figures::FiguresState,
     /// Decoded project logos, bot pictures and faces, shared by content.
     pub images: rune::ImageCache,
     pub media: images::MediaStore,
@@ -538,8 +536,7 @@ impl AppState {
             diff_loading: false,
             diff_error: None,
             diff_review: diff::DiffReview::default(),
-            figure: FigureHost::demo(),
-            figures: figures::NativeFiguresState::default(),
+            figures: figures::FiguresState::default(),
             images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
             media: images::MediaStore::default(),
             net: None,
@@ -878,8 +875,7 @@ impl AppState {
             diff_loading: false,
             diff_error: None,
             diff_review,
-            figure: FigureHost::demo(),
-            figures: figures::NativeFiguresState::default(),
+            figures: figures::FiguresState::default(),
             images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
             media: images::MediaStore::default(),
             net: None,
@@ -976,9 +972,7 @@ impl AppState {
         } else {
             self.warm.suspend();
         }
-        let mut changed = self.figure.poll(now, tx);
-        changed |= self.figures_poll(now, tx);
-        changed |= self.settings_figures_example_poll(now, tx);
+        let mut changed = self.figures_poll(now, tx);
         changed |= self.notifications_poll(now, tx);
         #[cfg(target_os = "android")]
         self.checkpoint_poll(now, tx);
@@ -1206,9 +1200,7 @@ impl AppState {
         }) {
             self.bind_worktree(&id);
         }
-        if location.tab != Tab::Figure {
-            self.open_tab(location.tab);
-        }
+        self.open_tab(location.tab);
         if run_ended {
             self.leave_ended_run();
         }
@@ -1297,7 +1289,6 @@ impl AppState {
                     self.fetch_and_subscribe_agent(net, &proc_id);
                 }
             }
-            Tab::Figure => {}
             Tab::ProjectPages => self.open_context_page(),
             Tab::NewConversation => {}
             Tab::Settings => self.ensure_settings_loaded(),

@@ -1730,6 +1730,35 @@ DEALINGS IN THE SOFTWARE.
 
 ## Apache-2.0 OR MIT
 
+- cef 158.0.0+158.0.6 (Rust crate)
+- cef-dll-sys 158.0.0+158.0.6 (Rust crate)
+
+```text
+MIT License
+
+Copyright (c) 2023 Wu Yuwei
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Apache-2.0 OR MIT
+
 - cmov 0.5.4 (Rust crate)
 
 - Shared licence text 1 (Apache License) — see below.
@@ -1849,6 +1878,7 @@ DEALINGS IN THE SOFTWARE.
 ## Apache-2.0 OR MIT
 
 - idna_adapter 1.1.0 (Rust crate)
+- idna_adapter 1.2.2 (Rust crate)
 
 - Shared licence text 1 (Apache License) — see below.
 
@@ -2865,6 +2895,42 @@ DEALINGS IN THE SOFTWARE.
 - alloc-stdlib 0.3.0 (Rust crate)
 
 - Shared licence text 19 (Copyright (c) 2016 Dropbox, Inc.) — see below.
+
+## BSD-3-Clause
+
+- Chromium Embedded Framework (CEF) 158.0.6 (desktop runtime). Bundled in desktop releases alongside patterm-browser-engine; Chromium third-party notices ship in CREDITS.html inside the browser-engine bundle.
+
+```text
+// Copyright (c) 2008-2020 Marshall A. Greenblatt. Portions Copyright (c)
+// 2006-2009 Google Inc. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the name Chromium Embedded
+// Framework nor the names of its contributors may be used to endorse
+// or promote products derived from this software without specific prior
+// written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## BSD-3-Clause
 
@@ -3938,6 +4004,7 @@ THIS SOFTWARE.
 ## ISC
 
 - libloading 0.8.9 (Rust crate)
+- libloading 0.9.1 (Rust crate)
 
 ```text
 Copyright © 2015, Simonas Kazlauskas
@@ -5972,7 +6039,6 @@ THE SOFTWARE.
 
 - procwatch 0.1.0 (Rust crate)
 - psychoscript 0.2.0 (Rust crate)
-- psychoscript 0.8.0 (Rust crate)
 - rune 0.0.1 (Rust crate)
 - rune-core 0.0.1 (Rust crate)
 - rune-edit 0.0.1 (Rust crate)
@@ -5989,7 +6055,6 @@ THE SOFTWARE.
 - rune-paint 0.0.1 (Rust crate)
 - rune-present 0.0.1 (Rust crate)
 - rune-preview 0.0.1 (Rust crate)
-- rune-psychoscript 0.0.1 (Rust crate)
 - rune-render 0.0.1 (Rust crate)
 - rune-spell 0.0.1 (Rust crate)
 - rune-staging 0.0.1 (Rust crate)
@@ -7316,8 +7381,10 @@ DEALINGS IN THE SOFTWARE.
 - ref-cast 1.0.27 (Rust crate)
 - serde 1.0.228 (Rust crate)
 - serde 1.0.229 (Rust crate)
+- serde 1.0.230 (Rust crate)
 - serde_core 1.0.228 (Rust crate)
 - serde_core 1.0.229 (Rust crate)
+- serde_core 1.0.230 (Rust crate)
 - serde_json 1.0.150 (Rust crate)
 - serde_json 1.0.157 (Rust crate)
 - serde_path_to_error 0.1.20 (Rust crate)
@@ -11517,6 +11584,7 @@ SOFTWARE.
 
 - libc 0.2.186 (Rust crate)
 - libc 0.2.191 (Rust crate)
+- libc 0.2.192 (Rust crate)
 
 - Shared licence text 3 (Apache License) — see below.
 

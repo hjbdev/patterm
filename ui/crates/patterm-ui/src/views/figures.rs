@@ -1,102 +1,81 @@
-//! Native Rune figure cards in transcripts and their split from reply Markdown.
+//! Sandboxed HTML figures (`html_render`) and MCP Apps in transcripts: token
+//! splitting, inline Web/Desktop/Android rendering, Source inspector,
+//! fullscreen overlay, and host-confirmed answers/messages.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use rune::{Cx, El, TextStyle, col, row, text};
-
-use crate::components::forms;
-use crate::ds::{self, r};
-use crate::figure::valid_figure_id;
-use crate::state::figures::{FigureAnswerConfirmation, FigureCardData, FigureDef, McpAppCardData};
-use crate::state::{AppState, ChatRow};
-use patterm_protocol::conversation::Role;
 use patterm_protocol::figures::{McpAppCsp, StoredMcpAppFigure};
+use rune::{Cx, El, TextStyle, col, row, text};
 use serde_json::Value;
 
-/// One reply part split at top-level `[patterm_figure:id]` lines.
+use crate::components::forms;
+use crate::ds;
+use crate::ds::r;
+use crate::state::AppState;
+use crate::state::figures::{
+    FigureAnswerConfirmation, FigureDef, HtmlFigureCardData, HtmlOverlayKind, McpAppCardData,
+    valid_figure_id,
+};
+use crate::state::types::ChatRow;
+
+/// Shown in place of `[patterm_figure:<id>]` for retired native PsychoScript
+/// figures from earlier conversations.
+pub(crate) const RETIRED_NATIVE_FIGURE_NOTE: &str = "This older native figure is no longer shown.";
+const HISTORY_FIGURE_NOTE: &str = "There was a figure here.";
+
+/// One piece of an assistant reply split at standalone `[patterm_figure:id]` lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReplyFigurePart {
     Text(String),
     Figure { id: String },
 }
 
-/// Splits a reply's source around standalone `[patterm_figure:id]` lines,
-/// leaving tokens in code fences as literal Markdown. An empty result means
-/// the reply has no figure tokens and can use the plain Markdown cache.
+/// Splits an assistant reply on lines that contain only `[patterm_figure:id]`,
+/// matching Patterm's transcript token placement rules.
 pub(crate) fn split_figure_tokens(source: &str) -> Vec<ReplyFigurePart> {
-    if !source.contains("[patterm_figure:") {
-        return Vec::new();
-    }
     let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut fence: Option<(u8, usize)> = None;
-    for raw_line in source.split_inclusive('\n') {
-        let without_newline = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-        let line = without_newline.strip_suffix('\r').unwrap_or(without_newline);
-        let marker = fence_marker(line);
-        let was_inside = fence.is_some();
-        match (fence, marker) {
-            (Some((ch, len)), Some((marker_ch, marker_len, info)))
-                if ch == marker_ch && marker_len >= len && info.trim().is_empty() =>
-            {
-                fence = None;
-            }
-            (Some(_), _) => {}
-            (None, Some((marker_ch, marker_len, _))) => fence = Some((marker_ch, marker_len)),
-            (None, None) => {}
+    let mut buffer: Vec<&str> = Vec::new();
+    let flush = |buffer: &mut Vec<&str>, parts: &mut Vec<ReplyFigurePart>| {
+        if buffer.is_empty() {
+            return;
         }
-        if !was_inside
-            && fence.is_none()
-            && marker.is_none()
-            && let Some(id) = token_line(line)
-        {
-            if !current.trim().is_empty() {
-                parts.push(ReplyFigurePart::Text(std::mem::take(&mut current)));
-            } else {
-                current.clear();
-            }
-            parts.push(ReplyFigurePart::Figure { id });
+        let text = buffer.join("\n");
+        buffer.clear();
+        if !text.trim().is_empty() {
+            parts.push(ReplyFigurePart::Text(text));
+        }
+    };
+    let mut in_fence = false;
+    for line in source.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            buffer.push(line);
             continue;
         }
-        current.push_str(raw_line);
+        if !in_fence
+            && let Some(id) = trimmed
+                .strip_prefix("[patterm_figure:")
+                .and_then(|rest| rest.strip_suffix(']'))
+                .filter(|id| valid_figure_id(id))
+        {
+            flush(&mut buffer, &mut parts);
+            parts.push(ReplyFigurePart::Figure { id: id.to_owned() });
+            continue;
+        }
+        buffer.push(line);
     }
-    if !current.trim().is_empty() || parts.is_empty() {
-        parts.push(ReplyFigurePart::Text(current));
-    }
+    flush(&mut buffer, &mut parts);
     parts
 }
 
-fn token_line(line: &str) -> Option<String> {
-    let inner = line.trim().strip_prefix("[patterm_figure:")?.strip_suffix(']')?;
-    valid_figure_id(inner).then(|| inner.to_owned())
-}
-
-fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
-    let indent = line.bytes().take_while(|byte| *byte == b' ').count();
-    if indent > 3 {
-        return None;
-    }
-    let rest = &line[indent..];
-    let ch = *rest.as_bytes().first()?;
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let len = rest.bytes().take_while(|byte| *byte == ch).count();
-    let info = &rest[len..];
-    (len >= 3 && !(ch == b'`' && info.contains('`'))).then_some((ch, len, info))
-}
-
-/// Stands where an HTML figure from before native figures was placed.
-pub(crate) const HTML_FIGURE_NOTE: &str =
-    "There was an HTML figure here. Patterm no longer shows them.";
-const HISTORY_FIGURE_NOTE: &str = "There was a figure here. History doesn't show figures.";
-
-/// History's rows, with a note where a reply placed a figure. They don't record
-/// which kind it was, and the call that made it may be on another page.
+/// Replaces standalone figure tokens with a muted note in read-only history
+/// previews where tool rows are not loaded.
 pub(crate) fn with_figure_notes(rows: &[ChatRow]) -> Vec<Cow<'_, ChatRow>> {
     rows.iter()
         .map(|row| {
-            if row.role != Role::Assistant || !row.text.contains("[patterm_figure:") {
+            if !row.text.contains("[patterm_figure:") {
                 return Cow::Borrowed(row);
             }
             let mut row = row.clone();
@@ -114,7 +93,7 @@ pub(crate) fn with_figure_notes(rows: &[ChatRow]) -> Vec<Cow<'_, ChatRow>> {
 
 /// Stable slot/card key for an MCP App figure ID. Both the automatic card and
 /// the first explicit `[patterm_figure:<id>]` placement use occurrence `0` so
-/// the mounted web iframe preserves unsaved user state when a reply places it.
+/// the mounted view preserves unsaved user state when a reply places it.
 pub(crate) fn mcp_app_slot_key(key_prefix: &str, figure_id: &str, occurrence: usize) -> String {
     if occurrence == 0 {
         format!("{key_prefix}mcp-app-{figure_id}")
@@ -123,29 +102,34 @@ pub(crate) fn mcp_app_slot_key(key_prefix: &str, figure_id: &str, occurrence: us
     }
 }
 
-/// One transcript figure reference: the resolved native figure card, a
-/// loading placeholder, an error, or the muted missing-page text.
+/// Stable slot/card key for an `html_render` figure ID.
+pub(crate) fn html_figure_slot_key(key_prefix: &str, figure_id: &str, occurrence: usize) -> String {
+    format!("{key_prefix}figure-{figure_id}-{occurrence}")
+}
+
+/// One transcript figure reference: an HTML figure, an MCP App, a retired
+/// native figure note, or the muted missing-page text.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn figure_ref(
     s: &AppState,
-    cx: &Cx<AppState>,
+    _cx: &Cx<AppState>,
     _mobile: bool,
     def: Option<&FigureDef>,
     figure_id: &str,
     key_prefix: &str,
     expanded: &HashSet<String>,
     on_toggle: fn(&mut AppState, &str),
-    index: usize,
-    mcp_app_occurrence: usize,
+    _index: usize,
+    occurrence: usize,
     token: &str,
 ) -> El {
     let c = ds::c();
-    let key = format!("{key_prefix}figure-{figure_id}-{index}");
     let Some(def) = def else {
-        let note = if s.html_figure_ids().any(|id| id == figure_id) {
-            text(HTML_FIGURE_NOTE)
+        let key = html_figure_slot_key(key_prefix, figure_id, occurrence);
+        let note = if s.retired_native_figure_ids().any(|id| id == figure_id) {
+            text(RETIRED_NATIVE_FIGURE_NOTE)
         } else {
-            text(token.to_owned()).help(format!("No page named {figure_id} in this conversation"))
+            text(token.to_owned()).help(format!("No figure named {figure_id} in this conversation"))
         };
         return col()
             .w_full()
@@ -153,193 +137,30 @@ pub(crate) fn figure_ref(
             .py(2.0)
             .child(note.key(key).font(crate::ds::ty::caption()).color(c.text_muted).wrap());
     };
-    if let FigureDef::McpApp { sha256 } = def {
-        let app_key = mcp_app_slot_key(key_prefix, figure_id, mcp_app_occurrence);
-        return mcp_app_card(s, sha256, &app_key, expanded, on_toggle);
-    }
-    let title = match def {
-        FigureDef::Inline(create) => create.title.clone(),
-        FigureDef::Stored { .. } | FigureDef::McpApp { .. } => "Figure".to_owned(),
-    };
-    let (title, content, source, confirmation) = match s.figure_card(def) {
-        FigureCardData::Loading => (
-            title,
-            row()
-                .key(format!("{key}:loading"))
-                .w_full()
-                .min_w(0.0)
-                .padding(12.0)
-                .radius(10.0)
-                .fill(c.composer_bg)
-                .border(1.0, c.border_subtle)
-                .child(text("Loading figure…").font(crate::ds::ty::caption()).color(c.text_muted)),
-            None,
-            None,
-        ),
-        FigureCardData::Error(message) => {
-            (title, error_card(format!("{key}:error"), &message), None, None)
+    match def {
+        FigureDef::McpApp { sha256 } => {
+            let app_key = mcp_app_slot_key(key_prefix, figure_id, occurrence);
+            mcp_app_card(s, sha256, &app_key, expanded, on_toggle)
         }
-        FigureCardData::Ready(host) => {
-            let title = host.title().to_owned();
-            let source = Some(host.source().to_owned());
-            let confirmation = s.figure_answer_confirmation(&host);
-            let body = if let Some(error) = host.error() {
-                error_card(format!("{key}:stopped"), &error)
-            } else {
-                let canvas =
-                    col().key(format!("{key}:canvas")).w_full().min_w(0.0).child(host.view(cx));
-                if host.dismissed.get() {
-                    canvas.on_any_press(move |_: &mut AppState, _, _, _| host.dismissed.set(false))
-                } else {
-                    canvas
-                }
-            };
-            (title, body, source, confirmation)
+        FigureDef::Html { sha256 } => {
+            let html_key = html_figure_slot_key(key_prefix, figure_id, occurrence);
+            html_figure_card(s, sha256, &html_key, expanded, on_toggle)
         }
-    };
-    let source_key = format!("{key}:source-toggle");
-    let source_open = expanded.contains(&format!("{key}:source"));
-    let mut card = col().key(key.clone()).w_full().min_w(0.0).gap(6.0).py(4.0).child(
-        row()
-            .key(format!("{key}:header"))
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .center_y()
-            .child(
-                text(title.clone())
-                    .key(format!("{key}:title"))
-                    .font(TextStyle::new(13.0, 500.0).lh(18.0))
-                    .color(c.primary)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .children(source.as_ref().map(|_| {
-                let toggle_key = format!("{key}:source");
-                let label = if source_open { "Page" } else { "Source" };
-                row()
-                    .key(source_key)
-                    .role("button")
-                    .label(label.to_owned())
-                    .help(if source_open {
-                        "Show the figure page"
-                    } else {
-                        "Show the figure source"
-                    })
-                    .focusable(true)
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(r::SM)
-                    .center_y()
-                    .hover_fill(c.row_hover)
-                    .press_fill(c.row_active)
-                    .on_press(move |st: &mut AppState, _: &mut rune::Tx| {
-                        on_toggle(st, &toggle_key);
-                    })
-                    .child(
-                        text(label.to_owned())
-                            .font(crate::ds::ty::caption())
-                            .color(c.text_muted)
-                            .single_line(),
-                    )
-            })),
-    );
-    if source_open {
-        if let Some(source) = source {
-            card = card.child(
-                col()
-                    .key(format!("{key}:source-view"))
-                    .w_full()
-                    .min_w(0.0)
-                    .max_h(320.0)
-                    .padding(10.0)
-                    .radius(r::MD)
-                    .fill(c.composer_bg)
-                    .border(1.0, c.border_subtle)
-                    .scroll(rune::ScrollSpec::default())
-                    .child(
-                        text(source)
-                            .font(crate::ds::ty::mono_xs())
-                            .color(c.text_muted)
-                            .wrap_anywhere()
-                            .selectable(true),
-                    ),
-            );
-        } else {
-            card = card.child(content);
-        }
-    } else {
-        card = card.child(content);
     }
-    if let Some(confirmation) = confirmation {
-        card = card.child(answer_confirmation(format!("{key}:answer-confirm"), confirmation));
-    }
-    card
 }
 
-/// Host-rendered confirmation for a figure's staged answer. The exact plain
-/// text comes from Patterm, never from the sandboxed script, and only these
-/// host buttons can send or cancel it.
-fn answer_confirmation(key: String, confirmation: FigureAnswerConfirmation) -> El {
-    let c = ds::c();
-    let k = ds::patterm_kit();
-    let token = confirmation.token;
-    col()
-        .key(key.clone())
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .padding(10.0)
-        .radius(r::MD)
-        .fill(c.composer_bg)
-        .border(1.0, c.border_strong)
-        .child(
-            text("Send this answer to the agent?")
-                .font(crate::ds::ty::tool_row_medium())
-                .color(c.primary),
-        )
-        .child(
-            text(confirmation.text)
-                .key(format!("{key}:text"))
-                .font(crate::ds::ty::body())
-                .color(c.primary)
-                .wrap_anywhere()
-                .selectable(true),
-        )
-        .child(
-            text("This sends the exact message above as you.")
-                .font(crate::ds::ty::caption())
-                .color(c.text_muted)
-                .wrap(),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    forms::xs_secondary_button(
-                        "Cancel",
-                        false,
-                        move |st: &mut AppState| {
-                            st.figure_cancel_answer(token);
-                        },
-                        k,
-                    )
-                    .key(format!("{key}:cancel")),
-                )
-                .child(
-                    forms::xs_primary_button(
-                        "Send answer",
-                        false,
-                        move |st: &mut AppState| {
-                            st.figure_confirm_answer(token);
-                        },
-                        k,
-                    )
-                    .key(format!("{key}:send")),
-                ),
-        )
+/// Automatically renders an MCP App figure card below a tool group when the
+/// assistant did not place `[patterm_figure:<id>]` manually in its reply.
+pub(crate) fn mcp_app_auto_card(
+    s: &AppState,
+    sha256: &str,
+    figure_id: &str,
+    key_prefix: &str,
+    expanded: &HashSet<String>,
+    on_toggle: fn(&mut AppState, &str),
+) -> El {
+    let key = mcp_app_slot_key(key_prefix, figure_id, 0);
+    mcp_app_card(s, sha256, &key, expanded, on_toggle)
 }
 
 fn error_card(key: String, message: &str) -> El {
@@ -367,18 +188,210 @@ fn error_card(key: String, message: &str) -> El {
         )
 }
 
-/// Automatically renders an MCP App figure card below a tool group when the
-/// assistant did not place `[patterm_figure:<id>]` manually in its reply.
-pub(crate) fn mcp_app_auto_card(
+fn html_figure_card(
     s: &AppState,
     sha256: &str,
-    figure_id: &str,
-    key_prefix: &str,
+    key: &str,
     expanded: &HashSet<String>,
     on_toggle: fn(&mut AppState, &str),
 ) -> El {
-    let key = mcp_app_slot_key(key_prefix, figure_id, 0);
-    mcp_app_card(s, sha256, &key, expanded, on_toggle)
+    let c = ds::c();
+    let k = ds::patterm_kit();
+    let source_key = format!("{key}:source");
+    let source_open = expanded.contains(&source_key);
+
+    match s.html_figure_card(sha256) {
+        HtmlFigureCardData::Loading => col().key(key.to_owned()).w_full().min_w(0.0).py(4.0).child(
+            row()
+                .key(format!("{key}:loading"))
+                .w_full()
+                .min_w(0.0)
+                .padding(12.0)
+                .radius(10.0)
+                .fill(c.composer_bg)
+                .border(1.0, c.border_subtle)
+                .child(text("Loading figure…").font(crate::ds::ty::caption()).color(c.text_muted)),
+        ),
+        HtmlFigureCardData::Error(message) => col()
+            .key(key.to_owned())
+            .w_full()
+            .min_w(0.0)
+            .py(4.0)
+            .child(error_card(format!("{key}:error"), &message)),
+        HtmlFigureCardData::Ready(doc) => {
+            let open_url = s.html_figure_open_url(&doc.sha256);
+            let confirmation = s.mcp_app_message_confirmation(key);
+            let is_fullscreen = s.mcp_app_is_fullscreen(key);
+            let meta_label = doc
+                .template
+                .as_ref()
+                .map(|t| format!("{} v{}", t.name, t.version))
+                .unwrap_or_else(|| "HTML".to_owned());
+
+            let mut header = row()
+                .key(format!("{key}:header"))
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(doc.title.clone())
+                        .key(format!("{key}:title"))
+                        .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                        .color(c.primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(meta_label)
+                        .font(crate::ds::ty::caption())
+                        .color(c.text_muted)
+                        .single_line(),
+                );
+
+            let inline_capable = cfg!(target_arch = "wasm32")
+                || cfg!(target_os = "android")
+                || crate::mcp_app_desktop::is_available();
+            if inline_capable {
+                let fs_key = key.to_owned();
+                let fs_label = if is_fullscreen { "Inline" } else { "Expand" };
+                header = header.child(header_action_button(
+                    format!("{key}:fullscreen-toggle"),
+                    fs_label,
+                    move |st: &mut AppState, _: &mut rune::Tx| {
+                        let next = !st.mcp_app_is_fullscreen(&fs_key);
+                        st.mcp_app_set_fullscreen(&fs_key, next);
+                    },
+                ));
+            }
+
+            {
+                let url = open_url.clone();
+                let open_label = if cfg!(target_arch = "wasm32") {
+                    "New tab"
+                } else {
+                    "Open"
+                };
+                header = header.child(header_action_button(
+                    format!("{key}:open-tab"),
+                    open_label,
+                    move |_: &mut AppState, tx: &mut rune::Tx| {
+                        let _ = tx.open_url_then(&url, |_: &mut AppState, _, _| {});
+                    },
+                ));
+            }
+
+            {
+                let toggle_key = source_key.clone();
+                let label = if source_open { "Figure" } else { "Source" };
+                header = header.child(header_action_button(
+                    format!("{key}:source-toggle"),
+                    label,
+                    move |st: &mut AppState, _: &mut rune::Tx| {
+                        on_toggle(st, &toggle_key);
+                    },
+                ));
+            }
+
+            let mut card =
+                col().key(key.to_owned()).w_full().min_w(0.0).gap(6.0).py(4.0).child(header);
+
+            let height = s.html_figure_height(key, doc.height);
+            let overlay = HtmlOverlayKind::HtmlFigure(doc.clone());
+            if source_open {
+                card = card.child(source_inspector(
+                    format!("{key}:source-view"),
+                    doc.source_html.clone(),
+                ));
+            } else if cfg!(target_arch = "wasm32") || cfg!(target_os = "android") {
+                let slot_key = key.to_owned();
+                let overlay_for_layout = overlay.clone();
+                card = card.child(
+                    col()
+                        .key(format!("{key}:web-slot"))
+                        .w_full()
+                        .min_w(0.0)
+                        .h(height)
+                        .radius(r::MD)
+                        .fill(c.composer_bg)
+                        .border(1.0, c.border_subtle)
+                        .padding(12.0)
+                        .on_drawn_layout_tx(move |st: &mut AppState, rect, tx| {
+                            st.mcp_app_register_slot(
+                                slot_key.clone(),
+                                overlay_for_layout.clone(),
+                                rect,
+                            );
+                            tx.live_only();
+                        })
+                        .child(
+                            text(format!("{} · Sandboxed HTML", doc.title))
+                                .font(crate::ds::ty::caption())
+                                .color(c.text_muted)
+                                .wrap(),
+                        ),
+                );
+            } else if crate::mcp_app_desktop::is_available() {
+                if is_fullscreen {
+                    card = card.child(fullscreen_placeholder(key, height, 1.0));
+                } else {
+                    card = card.child(desktop_mcp_app_canvas(
+                        key,
+                        &overlay,
+                        "Sandboxed HTML",
+                        Some(height),
+                        1.0,
+                    ));
+                }
+            } else {
+                let url = open_url.clone();
+                card = card.child(
+                    row()
+                        .key(format!("{key}:native-fallback"))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .padding(12.0)
+                        .radius(r::MD)
+                        .fill(c.composer_bg)
+                        .border(1.0, c.border_subtle)
+                        .center_y()
+                        .child(
+                            text("Sandboxed HTML · Browser engine not installed")
+                                .font(crate::ds::ty::caption())
+                                .color(c.text_muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            forms::xs_primary_button(
+                                "Open figure",
+                                false,
+                                move |_: &mut AppState| {},
+                                k,
+                            )
+                            .key(format!("{key}:native-open-btn"))
+                            .on_press(
+                                move |_: &mut AppState, tx: &mut rune::Tx| {
+                                    let _ = tx.open_url_then(&url, |_: &mut AppState, _, _| {});
+                                },
+                            ),
+                        ),
+                );
+            }
+
+            if let Some(confirmation) = confirmation {
+                card = card.child(mcp_app_message_confirmation_bar(
+                    format!("{key}:msg-confirm"),
+                    &doc.title,
+                    confirmation,
+                ));
+            }
+            card
+        }
+    }
 }
 
 fn mcp_app_card(
@@ -445,29 +458,14 @@ fn mcp_app_card(
             if inline_capable {
                 let fs_key = key.to_owned();
                 let fs_label = if is_fullscreen { "Inline" } else { "Expand" };
-                header = header.child(
-                    row()
-                        .key(format!("{key}:fullscreen-toggle"))
-                        .role("button")
-                        .label(fs_label.to_owned())
-                        .focusable(true)
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(r::SM)
-                        .center_y()
-                        .hover_fill(c.row_hover)
-                        .press_fill(c.row_active)
-                        .on_press(move |st: &mut AppState, _: &mut rune::Tx| {
-                            let next = !st.mcp_app_is_fullscreen(&fs_key);
-                            st.mcp_app_set_fullscreen(&fs_key, next);
-                        })
-                        .child(
-                            text(fs_label.to_owned())
-                                .font(crate::ds::ty::caption())
-                                .color(c.text_muted)
-                                .single_line(),
-                        ),
-                );
+                header = header.child(header_action_button(
+                    format!("{key}:fullscreen-toggle"),
+                    fs_label,
+                    move |st: &mut AppState, _: &mut rune::Tx| {
+                        let next = !st.mcp_app_is_fullscreen(&fs_key);
+                        st.mcp_app_set_fullscreen(&fs_key, next);
+                    },
+                ));
             }
 
             {
@@ -477,60 +475,31 @@ fn mcp_app_card(
                 } else {
                     "Open app"
                 };
-                header = header.child(
-                    row()
-                        .key(format!("{key}:open-tab"))
-                        .role("button")
-                        .label(open_label.to_owned())
-                        .focusable(true)
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(r::SM)
-                        .center_y()
-                        .hover_fill(c.row_hover)
-                        .press_fill(c.row_active)
-                        .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
-                            let _ = tx.open_url_then(&url, |_: &mut AppState, _, _| {});
-                        })
-                        .child(
-                            text(open_label.to_owned())
-                                .font(crate::ds::ty::caption())
-                                .color(c.text_muted)
-                                .single_line(),
-                        ),
-                );
+                header = header.child(header_action_button(
+                    format!("{key}:open-tab"),
+                    open_label,
+                    move |_: &mut AppState, tx: &mut rune::Tx| {
+                        let _ = tx.open_url_then(&url, |_: &mut AppState, _, _| {});
+                    },
+                ));
             }
 
             {
                 let toggle_key = source_key.clone();
                 let label = if source_open { "App" } else { "Source" };
-                header = header.child(
-                    row()
-                        .key(format!("{key}:source-toggle"))
-                        .role("button")
-                        .label(label.to_owned())
-                        .focusable(true)
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(r::SM)
-                        .center_y()
-                        .hover_fill(c.row_hover)
-                        .press_fill(c.row_active)
-                        .on_press(move |st: &mut AppState, _: &mut rune::Tx| {
-                            on_toggle(st, &toggle_key);
-                        })
-                        .child(
-                            text(label.to_owned())
-                                .font(crate::ds::ty::caption())
-                                .color(c.text_muted)
-                                .single_line(),
-                        ),
-                );
+                header = header.child(header_action_button(
+                    format!("{key}:source-toggle"),
+                    label,
+                    move |st: &mut AppState, _: &mut rune::Tx| {
+                        on_toggle(st, &toggle_key);
+                    },
+                ));
             }
 
             let mut card =
                 col().key(key.to_owned()).w_full().min_w(0.0).gap(6.0).py(4.0).child(header);
 
+            let overlay = HtmlOverlayKind::McpApp(figure.clone());
             if source_open {
                 let source_text = format!(
                     "Resource: {}\nServer: {} · Tool: {}\nIsolation: {csp_label}\nTool input:\n{}\n\n{}",
@@ -541,28 +510,10 @@ fn mcp_app_card(
                         .unwrap_or_else(|_| figure.tool_input.to_string()),
                     figure.html,
                 );
-                card = card.child(
-                    col()
-                        .key(format!("{key}:source-view"))
-                        .w_full()
-                        .min_w(0.0)
-                        .max_h(320.0)
-                        .padding(10.0)
-                        .radius(r::MD)
-                        .fill(c.composer_bg)
-                        .border(1.0, c.border_subtle)
-                        .scroll(rune::ScrollSpec::default())
-                        .child(
-                            text(source_text)
-                                .font(crate::ds::ty::mono_xs())
-                                .color(c.text_muted)
-                                .wrap_anywhere()
-                                .selectable(true),
-                        ),
-                );
+                card = card.child(source_inspector(format!("{key}:source-view"), source_text));
             } else if cfg!(target_arch = "wasm32") || cfg!(target_os = "android") {
                 let slot_key = key.to_owned();
-                let fig_for_layout = figure.clone();
+                let overlay_for_layout = overlay.clone();
                 let height = s.mcp_app_height(key);
                 let border = if figure.prefers_border == Some(false) {
                     0.0
@@ -582,7 +533,7 @@ fn mcp_app_card(
                         .on_drawn_layout_tx(move |st: &mut AppState, rect, tx| {
                             st.mcp_app_register_slot(
                                 slot_key.clone(),
-                                fig_for_layout.clone(),
+                                overlay_for_layout.clone(),
                                 rect,
                             );
                             tx.live_only();
@@ -602,30 +553,11 @@ fn mcp_app_card(
                     1.0
                 };
                 if is_fullscreen {
-                    // The live desktop CEF OSR canvas is mounted in
-                    // `desktop_mcp_app_fullscreen_layer` under the same slot
-                    // key so inline layout does not fight fullscreen sizing.
-                    card = card.child(
-                        col()
-                            .key(format!("{key}:desktop-fullscreen-placeholder"))
-                            .w_full()
-                            .min_w(0.0)
-                            .h(height)
-                            .radius(r::MD)
-                            .fill(c.composer_bg)
-                            .border(border, c.border_subtle)
-                            .padding(12.0)
-                            .center()
-                            .child(
-                                text("Expanded to fullscreen")
-                                    .font(crate::ds::ty::caption())
-                                    .color(c.text_muted),
-                            ),
-                    );
+                    card = card.child(fullscreen_placeholder(key, height, border));
                 } else {
                     card = card.child(desktop_mcp_app_canvas(
                         key,
-                        &figure,
+                        &overlay,
                         &csp_label,
                         Some(height),
                         border,
@@ -696,9 +628,75 @@ fn mcp_app_card(
     }
 }
 
+fn header_action_button(
+    key: String,
+    label: &str,
+    on_press: impl Fn(&mut AppState, &mut rune::Tx) + 'static,
+) -> El {
+    let c = ds::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .px(6.0)
+        .py(2.0)
+        .radius(r::SM)
+        .center_y()
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .on_press(on_press)
+        .child(
+            text(label.to_owned())
+                .font(crate::ds::ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        )
+}
+
+fn source_inspector(key: String, source_text: String) -> El {
+    let c = ds::c();
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .max_h(320.0)
+        .padding(10.0)
+        .radius(r::MD)
+        .fill(c.composer_bg)
+        .border(1.0, c.border_subtle)
+        .scroll(rune::ScrollSpec::default())
+        .child(
+            text(source_text)
+                .font(crate::ds::ty::mono_xs())
+                .color(c.text_muted)
+                .wrap_anywhere()
+                .selectable(true),
+        )
+}
+
+fn fullscreen_placeholder(key: &str, height: f32, border: f32) -> El {
+    let c = ds::c();
+    col()
+        .key(format!("{key}:desktop-fullscreen-placeholder"))
+        .w_full()
+        .min_w(0.0)
+        .h(height)
+        .radius(r::MD)
+        .fill(c.composer_bg)
+        .border(border, c.border_subtle)
+        .padding(12.0)
+        .center()
+        .child(
+            text("Expanded to fullscreen")
+                .font(crate::ds::ty::caption())
+                .color(c.text_muted),
+        )
+}
+
 fn mcp_app_message_confirmation_bar(
     key: String,
-    server_name: &str,
+    source_name: &str,
     confirmation: FigureAnswerConfirmation,
 ) -> El {
     let c = ds::c();
@@ -714,7 +712,7 @@ fn mcp_app_message_confirmation_bar(
         .fill(c.composer_bg)
         .border(1.0, c.border_strong)
         .child(
-            text(format!("Send this message from {server_name} to the agent?"))
+            text(format!("Send this message from {source_name} to the agent?"))
                 .font(crate::ds::ty::tool_row_medium())
                 .color(c.primary),
         )
@@ -762,20 +760,16 @@ fn mcp_app_message_confirmation_bar(
 }
 
 /// Desktop inline CEF OSR pixel canvas inside Rune (`el().pixels_fit`).
-///
-/// Renders frames directly inside Rune's own `wgpu` pass so scroll clipping,
-/// rounded corners, modals, and popovers composite cleanly without native
-/// child-window airspace bugs.
 fn desktop_mcp_app_canvas(
     key: &str,
-    figure: &std::rc::Rc<patterm_protocol::figures::StoredMcpAppFigure>,
+    overlay: &HtmlOverlayKind,
     csp_label: &str,
     fixed_height: Option<f32>,
     border: f32,
 ) -> El {
     let c = ds::c();
     let slot_key_layout = key.to_owned();
-    let fig_for_layout = figure.clone();
+    let overlay_for_layout = overlay.clone();
 
     let mut stage = rune::el()
         .key(format!("{key}:desktop-osr"))
@@ -787,7 +781,7 @@ fn desktop_mcp_app_canvas(
         .focusable(true)
         .focus_on_press()
         .on_drawn_layout_tx(move |st: &mut AppState, rect, tx| {
-            st.mcp_app_register_slot(slot_key_layout.clone(), fig_for_layout.clone(), rect);
+            st.mcp_app_register_slot(slot_key_layout.clone(), overlay_for_layout.clone(), rect);
             tx.live_only();
         });
 
@@ -804,7 +798,7 @@ fn desktop_mcp_app_canvas(
         let key_slot = key.to_owned();
         stage = stage
             .role("img")
-            .label(figure.title.clone())
+            .label(overlay.title().to_owned())
             .pixels_fit(&pixels, rune::SurfaceFit::Fill)
             .on_drag(move |_: &mut AppState, drag: &mut rune::Drag, tx: &mut rune::Tx| {
                 let (x, y) = map_osr_point(drag.x, drag.y, drag.w, drag.h, fw, fh);
@@ -885,16 +879,20 @@ fn desktop_mcp_app_canvas(
     stage
 }
 
-/// Full-window Rune overlay when a desktop CEF OSR MCP App enters fullscreen.
+/// Full-window Rune overlay when a desktop CEF OSR figure/app enters fullscreen.
 #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
 pub(crate) fn desktop_mcp_app_fullscreen_layer(
     s: &AppState,
     key: &str,
-    figure: &std::rc::Rc<patterm_protocol::figures::StoredMcpAppFigure>,
+    overlay: &HtmlOverlayKind,
 ) -> El {
     let c = ds::c();
     let exit_key = key.to_owned();
-    let csp_label = mcp_app_csp_summary(&figure.csp);
+    let csp_label = match overlay {
+        HtmlOverlayKind::McpApp(fig) => mcp_app_csp_summary(&fig.csp),
+        HtmlOverlayKind::HtmlFigure(_) => "Sandboxed HTML".to_owned(),
+    };
+    let subtitle = overlay.subtitle();
     let confirmation = s.mcp_app_message_confirmation(key);
     let mut layer = col()
         .key(format!("{key}:desktop-fullscreen"))
@@ -909,7 +907,7 @@ pub(crate) fn desktop_mcp_app_fullscreen_layer(
                 .center_y()
                 .fill(c.surface)
                 .child(
-                    text(figure.title.clone())
+                    text(overlay.title().to_owned())
                         .font(TextStyle::new(14.0, 560.0).lh(20.0))
                         .color(c.primary)
                         .grow(1.0)
@@ -917,7 +915,7 @@ pub(crate) fn desktop_mcp_app_fullscreen_layer(
                         .truncate(),
                 )
                 .child(
-                    text(format!("{} · {csp_label}", figure.server_name))
+                    text(format!("{subtitle} · {csp_label}"))
                         .font(crate::ds::ty::caption())
                         .color(c.text_muted)
                         .single_line(),
@@ -946,12 +944,12 @@ pub(crate) fn desktop_mcp_app_fullscreen_layer(
                 ),
         )
         .child(rune::el().w_full().h(1.0).fill(c.border_subtle))
-        .child(desktop_mcp_app_canvas(key, figure, &csp_label, None, 0.0));
+        .child(desktop_mcp_app_canvas(key, overlay, &csp_label, None, 0.0));
     if let Some(confirmation) = confirmation {
         layer = layer.child(col().w_full().padding(12.0).fill(c.surface).child(
             mcp_app_message_confirmation_bar(
                 format!("{key}:fs-msg-confirm"),
-                &figure.server_name,
+                &subtitle,
                 confirmation,
             ),
         ));
@@ -974,7 +972,6 @@ fn map_osr_point(x: f32, y: f32, w: f32, h: f32, fw: u32, fh: u32) -> (i32, i32)
 }
 
 fn cef_modifiers(mods: &rune::Mods) -> u32 {
-    // CEF event flags: SHIFT=2, CTRL=4, ALT=8, COMMAND=128.
     (if mods.shift { 1 << 1 } else { 0 })
         | (if mods.ctrl { 1 << 2 } else { 0 })
         | (if mods.alt { 1 << 3 } else { 0 })
@@ -1022,7 +1019,7 @@ fn forward_osr_key(slot_key: &str, ev: &rune::KeyEvent) -> bool {
         }
         rune::Key::Backspace => send_special_key(slot_key, 8, mods),
         rune::Key::Tab => send_special_key(slot_key, 9, mods),
-        rune::Key::Escape => false, // Let Rune exit fullscreen / dismiss modals.
+        rune::Key::Escape => false,
         rune::Key::Left => send_special_key(slot_key, 37, mods),
         rune::Key::Up => send_special_key(slot_key, 38, mods),
         rune::Key::Right => send_special_key(slot_key, 39, mods),

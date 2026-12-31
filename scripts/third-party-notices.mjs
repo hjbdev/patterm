@@ -70,7 +70,10 @@ const overrides = {
   vsimd: { license: 'MIT', file: 'vsimd.LICENSE' },
   'uuid-simd': { license: 'MIT', file: 'vsimd.LICENSE' },
   // Offered as Apache-2.0 OR GPL-2.0-only; Patterm uses it under Apache-2.0.
-  self_cell: { license: 'Apache-2.0', file: 'self_cell.LICENSE-APACHE' }
+  self_cell: { license: 'Apache-2.0', file: 'self_cell.LICENSE-APACHE' },
+  // Published from tauri-apps/cef-rs without a bundled licence file; text from LICENSE-MIT at the crate's VCS revision.
+  cef: { license: 'Apache-2.0 OR MIT', file: 'cef-rs.LICENSE' },
+  'cef-dll-sys': { license: 'Apache-2.0 OR MIT', file: 'cef-rs.LICENSE' }
 };
 // The objc2 repository's crates, one for each Apple framework. The text is its
 // original MIT licence and its current one.
@@ -145,6 +148,10 @@ const targets = {
     'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
     'aarch64-apple-darwin', 'x86_64-pc-windows-msvc',
     'wasm32-unknown-unknown', 'aarch64-linux-android'
+  ],
+  'crates/patterm-browser-engine/Cargo.toml': [
+    'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
+    'aarch64-apple-darwin', 'x86_64-pc-windows-msvc'
   ]
 };
 const copyleft = /\b(A?GPL|LGPL|SSPL|EUPL|CDDL|EPL|OSL)\b/i;
@@ -296,6 +303,13 @@ function bundled(entry, ecosystem) {
 const byName = (a, b) => compareText(a.name, b.name) || compareVersion(a.version, b.version);
 const packages = [
   ...(await crates()).map((pkg) => resolve(pkg, 'Rust crate')),
+  bundled({
+    name: 'Chromium Embedded Framework (CEF)',
+    version: '158.0.6',
+    license: 'BSD-3-Clause',
+    files: ['cef.LICENSE'],
+    note: 'Bundled in desktop releases alongside patterm-browser-engine; Chromium third-party notices ship in CREDITS.html inside the browser-engine bundle.'
+  }, 'desktop runtime'),
   bundled({ name: 'Kotlin standard library', version: '2.2.21', license: 'Apache-2.0', files: ['kotlin.LICENSE', 'kotlin.NOTICE'] }, 'Android runtime'),
   ...copied.map((entry) => bundled(entry, 'copied source')),
   bundled({ name: 'Rune Inter and IBM Plex Mono', license: 'OFL-1.1', files: ['rune-Inter.LICENSE', 'rune-IBMPlexMono.LICENSE'] }, 'font'),

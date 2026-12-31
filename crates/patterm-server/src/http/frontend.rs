@@ -19,6 +19,8 @@ use crate::config::ServerConfig;
 use crate::figures::{is_sha256, mcp_apps};
 
 pub const FIGURE_FRAME_PATH: &str = "/figure-frame";
+pub const FIGURE_HOST_PATH: &str = "/figures/{sha256}";
+pub const FIGURE_HOST_JS_PATH: &str = "/figure-host.js";
 pub const MCP_APP_FRAME_PATH: &str = "/mcp-app-frame/{sha256}";
 pub const MCP_APP_HOST_PATH: &str = "/mcp-apps/{sha256}";
 pub const MCP_APP_HOST_JS_PATH: &str = "/mcp-app-host.js";
@@ -33,6 +35,10 @@ const FORMER_PATH: &str = "/experimental";
 pub(crate) const FIGURE_FRAME_HTML: &str = include_str!("figure-frame.html");
 /// No popups, and never `allow-same-origin`.
 pub(crate) const FIGURE_FRAME_CSP: &str = "sandbox allow-scripts allow-forms; default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+/// Standalone/embedded HTML Figure host page (`/figures/{sha256}`).
+pub(crate) const FIGURE_HOST_HTML: &str = include_str!("figure-host.html");
+/// Shared ES module implementing the HTML Figure host bridge.
+pub(crate) const FIGURE_HOST_JS: &str = include_str!("figure-host.js");
 /// Official MCP Apps sandbox proxy document loaded inside `/mcp-app-frame/{sha256}`.
 pub(crate) const MCP_APP_SANDBOX_HTML: &str = include_str!("mcp-app-sandbox.html");
 /// Standalone MCP App host page (`/mcp-apps/{sha256}`) for Desktop/Android & new tabs.
@@ -133,6 +139,45 @@ pub async fn mcp_app_frame(
         .headers_mut()
         .insert(header::CONTENT_SECURITY_POLICY, parsed_csp);
     no_store(response)
+}
+
+/// Standalone/embedded HTML Figure host page (`/figures/{sha256}`).
+pub async fn figure_host(
+    State(app): State<App>,
+    AxumPath(sha256): AxumPath<String>,
+    request: Request<Body>,
+) -> Response {
+    let cookies = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok());
+    if !validated_owner(&app.access, cookies).signed_in {
+        return no_store(Redirect::to("/").into_response());
+    }
+    if !is_sha256(&sha256) {
+        return super::error(StatusCode::NOT_FOUND, "Not found");
+    }
+    no_store(
+        (
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            FIGURE_HOST_HTML,
+        )
+            .into_response(),
+    )
+}
+
+/// Shared ES module for the HTML Figure host runtime (`/figure-host.js`).
+pub async fn figure_host_js() -> Response {
+    no_store(
+        (
+            [(
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            )],
+            FIGURE_HOST_JS,
+        )
+            .into_response(),
+    )
 }
 
 /// Standalone MCP App host page (`/mcp-apps/{sha256}`), opened from Native

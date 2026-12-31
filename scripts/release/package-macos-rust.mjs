@@ -6,7 +6,7 @@
 //   RUNE_WEB_OUT=dist/renderer bash ui/scripts/build-web.sh
 //   cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service -p patterm-sandbox
 //   cargo build --release --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
-// Usage: node scripts/release/package-macos-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]
+// Usage: node scripts/release/package-macos-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug] [--with-browser-engine]
 // The app and programs are ad-hoc signed, not notarized.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const USAGE = 'Usage: package-macos-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]';
+const USAGE = 'Usage: package-macos-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug] [--with-browser-engine]';
 const ARCH = process.arch;
 // Shiki's GPL-3.0 grammars and theme must stay out of releases (see package-rust.sh).
 const GPL_SHIKI = /\\?"name\\?"\s*:\s*\\?"(ada|gnuplot|nginx|racket|aurora-x)\\?"/;
@@ -46,6 +46,34 @@ for (const file of [...Object.values(programs), desktop]) {
   if (!fs.existsSync(file)) fail(`missing ${path.relative(ROOT, file)}; build the Rust binaries first`);
   // Exits with an error for another architecture.
   run('lipo', file, '-verify_arch', ARCH);
+}
+const browserEngineBundle = path.join(ROOT, 'crates', 'patterm-browser-engine', 'target', 'bundle');
+const browserEngineExe = path.join(browserEngineBundle, 'Contents', 'MacOS', 'patterm-browser-engine');
+const browserEngineHelper = path.join(
+  browserEngineBundle,
+  'Contents',
+  'Frameworks',
+  'patterm-browser-engine Helper.app',
+  'Contents',
+  'MacOS',
+  'patterm-browser-engine Helper'
+);
+const browserEngineFramework = path.join(
+  browserEngineBundle,
+  'Contents',
+  'Frameworks',
+  'Chromium Embedded Framework.framework'
+);
+const includeBrowserEngine = fs.existsSync(browserEngineExe);
+if (options.withBrowserEngine && !includeBrowserEngine) {
+  fail('missing crates/patterm-browser-engine/target/bundle/Contents/MacOS/patterm-browser-engine; run scripts/build-browser-engine.sh first');
+}
+if (includeBrowserEngine) {
+  if (!fs.existsSync(browserEngineFramework)) fail('missing Chromium Embedded Framework.framework in browser-engine bundle');
+  for (const file of [browserEngineExe, browserEngineHelper]) {
+    if (!fs.existsSync(file)) fail(`missing ${path.relative(ROOT, file)}; rebuild the browser engine bundle`);
+    run('lipo', file, '-verify_arch', ARCH);
+  }
 }
 
 const name = `patterm-${options.version}-macos-${ARCH}`;
@@ -108,6 +136,25 @@ function bundle(app) {
     CFBundleVersion: number, NSHighResolutionCapable: true
   }));
   run('plutil', '-convert', 'xml1', plist);
+  if (includeBrowserEngine) {
+    // Nested helper `.app` bundles live under `Contents/Helpers/` so Apple's
+    // `codesign --verify --deep --strict` seals every framework and helper cleanly.
+    const helperApp = path.join(contents, 'Helpers', 'patterm-browser-engine.app');
+    fs.mkdirSync(path.dirname(helperApp), { recursive: true });
+    run('cp', '-a', browserEngineBundle, helperApp);
+    const cefFramework = path.join(helperApp, 'Contents', 'Frameworks', 'Chromium Embedded Framework.framework');
+    const cefLibraries = path.join(cefFramework, 'Libraries');
+    if (fs.existsSync(cefLibraries)) {
+      for (const entry of fs.readdirSync(cefLibraries)) {
+        if (entry.endsWith('.dylib')) {
+          run('codesign', '--force', '--sign', '-', path.join(cefLibraries, entry));
+        }
+      }
+    }
+    run('codesign', '--force', '--sign', '-', cefFramework);
+    run('codesign', '--force', '--sign', '-', path.join(helperApp, 'Contents', 'Frameworks', 'patterm-browser-engine Helper.app'));
+    run('codesign', '--force', '--sign', '-', helperApp);
+  }
   run('codesign', '--force', '--sign', '-', app);
 }
 
@@ -122,10 +169,16 @@ function run(program, ...args) {
 
 function parseArgs(args) {
   const parsed = {};
-  for (let index = 0; index < args.length; index += 2) {
+  for (let index = 0; index < args.length; ) {
+    if (args[index] === '--with-browser-engine') {
+      parsed.withBrowserEngine = true;
+      index += 1;
+      continue;
+    }
     const key = { '--version': 'version', '--repo': 'repo', '--out': 'out', '--profile': 'profile' }[args[index]];
     if (!key || args[index + 1] === undefined) fail(USAGE);
     parsed[key] = args[index + 1];
+    index += 2;
   }
   return parsed;
 }

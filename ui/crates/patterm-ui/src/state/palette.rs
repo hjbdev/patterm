@@ -1494,7 +1494,6 @@ impl AppState {
             Tab::Bots => "bots",
             Tab::Terminal => "terminals",
             Tab::Diff => "worktrees",
-            Tab::Figure => "agents",
             Tab::ProjectPages => match self.context.page {
                 ProjectPageKind::Todos => "todos",
                 ProjectPageKind::Scratchpads => "scratchpads",

@@ -140,6 +140,7 @@ impl ViewConfig {
         parsed
             .path()
             .strip_prefix("/mcp-apps/")
+            .or_else(|| parsed.path().strip_prefix("/figures/"))
             .is_some_and(is_sha256_hex)
     }
 
@@ -150,10 +151,11 @@ impl ViewConfig {
         let Ok(parsed) = Url::parse(raw_url) else {
             return false;
         };
-        parsed
-            .path()
-            .strip_prefix("/mcp-app-frame/")
-            .is_some_and(is_sha256_hex)
+        parsed.path() == "/figure-frame"
+            || parsed
+                .path()
+                .strip_prefix("/mcp-app-frame/")
+                .is_some_and(is_sha256_hex)
     }
 
     fn bridge_script(&self) -> String {

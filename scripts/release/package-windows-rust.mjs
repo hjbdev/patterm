@@ -5,7 +5,7 @@
 //   RUNE_WEB_OUT=dist/renderer bash ui/scripts/build-web.sh
 //   cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
 //   cargo build --release --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
-// Usage: node scripts/release/package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]
+// Usage: node scripts/release/package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug] [--with-browser-engine]
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { brandWindowsExecutable } from './brand-windows.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const USAGE = 'Usage: package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]';
+const USAGE = 'Usage: package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug] [--with-browser-engine]';
 // Shiki's GPL-3.0 grammars and theme must stay out of releases (see package-rust.sh).
 const GPL_SHIKI = /\\?"name\\?"\s*:\s*\\?"(ada|gnuplot|nginx|racket|aurora-x)\\?"/;
 
@@ -45,6 +45,16 @@ for (const entry of fs.readdirSync(renderer, { recursive: true, withFileTypes: t
   }
 }
 for (const [name, directory] of Object.entries(BINARIES)) requireX64(path.join(ROOT, directory, name));
+const browserEngineBundle = path.join(ROOT, 'crates', 'patterm-browser-engine', 'target', 'bundle');
+const browserEngineExe = path.join(browserEngineBundle, 'patterm-browser-engine.exe');
+const includeBrowserEngine = fs.existsSync(browserEngineExe);
+if (options.withBrowserEngine && !includeBrowserEngine) {
+  fail('missing crates/patterm-browser-engine/target/bundle/patterm-browser-engine.exe; run scripts/build-browser-engine.sh first');
+}
+if (includeBrowserEngine) {
+  requireX64(browserEngineExe);
+  requireX64(path.join(browserEngineBundle, 'libcef.dll'));
+}
 
 const name = `patterm-${options.version}-windows-x64`;
 const out = path.resolve(options.out);
@@ -55,6 +65,9 @@ fs.mkdirSync(path.join(stage, 'target', 'release'), { recursive: true });
 fs.mkdirSync(path.join(stage, 'scripts'));
 fs.cpSync(renderer, path.join(stage, 'dist', 'renderer'), { recursive: true });
 for (const [file, directory] of Object.entries(BINARIES)) fs.copyFileSync(path.join(ROOT, directory, file), path.join(stage, 'target', 'release', file));
+if (includeBrowserEngine) {
+  fs.cpSync(browserEngineBundle, path.join(stage, 'target', 'release', 'browser-engine'), { recursive: true });
+}
 // Rust links no icon or version. Explorer, the taskbar and the Start menu show them.
 const app = path.join(stage, 'target', 'release', 'patterm-ui.exe');
 fs.writeFileSync(app, brandWindowsExecutable(fs.readFileSync(app),
@@ -97,10 +110,16 @@ function requireX64(file) {
 
 function parseArgs(args) {
   const parsed = {};
-  for (let index = 0; index < args.length; index += 2) {
+  for (let index = 0; index < args.length; ) {
+    if (args[index] === '--with-browser-engine') {
+      parsed.withBrowserEngine = true;
+      index += 1;
+      continue;
+    }
     const key = { '--version': 'version', '--repo': 'repo', '--out': 'out', '--profile': 'profile' }[args[index]];
     if (!key || args[index + 1] === undefined) fail(USAGE);
     parsed[key] = args[index + 1];
+    index += 2;
   }
   return parsed;
 }

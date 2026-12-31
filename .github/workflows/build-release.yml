@@ -158,8 +158,30 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  browser_engine:
+    strategy:
+      matrix:
+        include: *linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: rustup update stable --no-self-update
+      - name: Build the browser engine sidecar (CEF OSR)
+        env:
+          PROFILE: release
+        run: bash scripts/build-browser-engine.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser_engine_${{ matrix.arch }}
+          path: crates/patterm-browser-engine/target/bundle/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   package:
-    needs: [rune, server, desktop]
+    needs: [rune, server, desktop, browser_engine]
     strategy:
       matrix:
         include: *linux
@@ -182,11 +204,16 @@ jobs:
         with:
           name: desktop_${{ matrix.arch }}
           path: ui/target/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: browser_engine_${{ matrix.arch }}
+          path: crates/patterm-browser-engine/target/bundle
       - name: Package
         run: |
           # Artifacts lose the executable bit.
-          chmod +x target/release/patterm-{server,host,mcp,ws-daemon,sandbox-mcp} ui/target/release/patterm-ui
-          scripts/release/package-rust.sh --version "${VERSION#v}" --arch ${{ matrix.arch }} --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
+          chmod +x target/release/patterm-{server,host,mcp,ws-daemon,sandbox-mcp} ui/target/release/patterm-ui crates/patterm-browser-engine/target/bundle/patterm-browser-engine
+          if [[ -f crates/patterm-browser-engine/target/bundle/chrome-sandbox ]]; then chmod +x crates/patterm-browser-engine/target/bundle/chrome-sandbox; fi
+          scripts/release/package-rust.sh --version "${VERSION#v}" --arch ${{ matrix.arch }} --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release" --with-browser-engine
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ matrix.arch }}
@@ -224,8 +251,15 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
           ui/target/release/patterm-ui --version # Loads, and opens no window.
+      - name: Build the browser engine sidecar (CEF OSR)
+        env:
+          PROFILE: release
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+          bash scripts/build-browser-engine.sh
       - name: Package
-        run: node scripts/release/package-macos-rust.mjs --version "${VERSION#v}" --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
+        run: node scripts/release/package-macos-rust.mjs --version "${VERSION#v}" --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release" --with-browser-engine
       # The same programs, under another key: only publishing has the real one.
       - name: Install and update what was built
         uses: ./.github/actions/test-macos-release
@@ -273,8 +307,14 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
           ui/target/release/patterm-ui.exe --version # Loads, and opens no window.
+      - name: Build the browser engine sidecar (CEF OSR)
+        env:
+          PROFILE: release
+        run: |
+          command -v ninja >/dev/null 2>&1 || choco install -y ninja --no-progress
+          bash scripts/build-browser-engine.sh
       - name: Package
-        run: node scripts/release/package-windows-rust.mjs --version "${VERSION#v}" --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
+        run: node scripts/release/package-windows-rust.mjs --version "${VERSION#v}" --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release" --with-browser-engine
       # The same programs, under another key: only publishing has the real one.
       - name: Install and update what was built
         uses: ./.github/actions/test-windows-release

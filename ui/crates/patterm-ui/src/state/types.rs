@@ -8,7 +8,6 @@ use patterm_protocol::snooze::AgentSnooze;
 use patterm_protocol::status_labels::StatusLabelColor;
 use patterm_protocol::tool_family::ToolFamily;
 use patterm_protocol::workbench::CloseRequestDto;
-use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tab {
@@ -16,7 +15,6 @@ pub enum Tab {
     Bots,
     Terminal,
     Diff,
-    Figure,
     ProjectPages,
     /// The `NewConversation` hero launcher (HarnessFan + hero composer + target pickers).
     NewConversation,
@@ -422,36 +420,19 @@ pub struct ChatAttachment {
     pub video: bool,
 }
 
-/// The source of a native Rune figure carried by a `figure_render` tool call.
-#[derive(Clone, Debug, PartialEq)]
-pub enum FigureSource {
-    Script {
-        script: String,
-    },
-    Template {
-        name: String,
-        version: Option<u32>,
-        data: Value,
-    },
-}
-
-/// A native `figure_render` call in a transcript row.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FigureCreate {
+/// An HTML figure created by an `html_render` tool call in a transcript row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlFigureCall {
     pub id: String,
-    pub title: String,
-    pub source: FigureSource,
-    pub height: Option<i64>,
-    /// The stored copy hash its reply recorded, when it was readable.
-    pub sha256: Option<String>,
+    pub sha256: String,
 }
 
 /// What kind of figure a code-mode `execute` result recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FigureKind {
-    Native,
+    Html,
     McpApp,
-    LegacyHtml,
+    RetiredNative,
 }
 
 /// A figure rendered by code-mode `execute`, addressed by its stored hash.
@@ -514,9 +495,10 @@ pub struct ChatRow {
     pub notify_message: String,
     pub is_subagent: bool,
     pub is_quiet_memory: bool,
-    /// A native figure created by this `figure_render` row.
-    pub figure: Option<FigureCreate>,
-    pub html_figure_id: Option<String>,
+    /// An HTML figure created by this `html_render` row.
+    pub html_figure: Option<HtmlFigureCall>,
+    /// Figure ID from a retired native `figure_render` row in older history.
+    pub retired_native_figure_id: Option<String>,
     /// Figures rendered inside a code-mode `execute` row.
     pub execute_figures: Vec<FigureStoredRef>,
     /// Who wrote a user turn.
@@ -563,8 +545,8 @@ impl Default for ChatRow {
             notify_message: String::new(),
             is_subagent: false,
             is_quiet_memory: false,
-            figure: None,
-            html_figure_id: None,
+            html_figure: None,
+            retired_native_figure_id: None,
             execute_figures: Vec::new(),
             sender: RowSender::User,
             attachments: Vec::new(),

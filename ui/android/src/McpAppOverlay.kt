@@ -436,7 +436,7 @@ internal class McpAppOverlay(
         if (!target.host.equals(origin.host, true)) return false
         if (target.port != origin.port) return false
         val path = target.path ?: return false
-        return path.startsWith("/mcp-apps/")
+        return path.startsWith("/mcp-apps/") || path.startsWith("/figures/")
     }
 
     private fun openSafeExternal(raw: String) {

@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Patterm Figure</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #09090b;
+      --surface: #111113;
+      --border: #27272a;
+      --text: #fafafa;
+      --muted: #a1a1aa;
+      --accent: #3b82f6;
+      --danger: #ef4444;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    .bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .bar-title {
+      font-size: 14px;
+      font-weight: 600;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .bar-meta {
+      font-size: 12px;
+      color: var(--muted);
+      margin-right: auto;
+      white-space: nowrap;
+    }
+    .bar button {
+      background: #18181b;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .bar button:hover { background: #27272a; }
+    .main {
+      max-width: 1120px;
+      margin: 16px auto;
+      padding: 0 16px 24px;
+    }
+    .main.fullscreen {
+      max-width: none;
+      margin: 0;
+      padding: 0;
+      height: calc(100vh - 49px);
+    }
+    .stage {
+      width: 100%;
+      min-height: 220px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      background: var(--surface);
+    }
+    .main.fullscreen .stage {
+      height: 100%;
+      border: 0;
+      border-radius: 0;
+    }
+    /* Embedded host mode (`?embed=1`): Rune renders the card chrome, header,
+       and source inspector; the host page renders only the sandboxed iframe. */
+    body.embed {
+      height: 100vh;
+      overflow: hidden;
+      background: transparent;
+    }
+    body.embed .bar,
+    body.embed .source {
+      display: none !important;
+    }
+    body.embed .main {
+      max-width: none;
+      margin: 0;
+      padding: 0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    body.embed .stage {
+      flex: 1 1 auto;
+      height: 100%;
+      min-height: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+    }
+    .source {
+      display: none;
+      margin-top: 12px;
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 60vh;
+      overflow: auto;
+    }
+    .source.visible { display: block; }
+    .confirm {
+      display: none;
+      margin-top: 12px;
+      padding: 12px;
+      border: 1px solid var(--accent);
+      border-radius: var(--radius);
+      background: #141926;
+      gap: 8px;
+      flex-direction: column;
+    }
+    .confirm.visible { display: flex; }
+    .confirm-title { font-size: 13px; font-weight: 600; }
+    .confirm-body {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      max-height: 160px;
+      overflow: auto;
+    }
+    .confirm-actions { display: flex; gap: 8px; }
+    .confirm-actions button {
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #18181b;
+      color: var(--text);
+    }
+    .confirm-actions button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .error {
+      padding: 16px;
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      border-radius: var(--radius);
+      background: rgba(239, 68, 68, 0.1);
+      color: #fca5a5;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <header class="bar">
+    <div id="app-title" class="bar-title">Loading figure…</div>
+    <div id="app-meta" class="bar-meta"></div>
+    <button id="btn-source" type="button">Source</button>
+    <button id="btn-fullscreen" type="button">Fullscreen</button>
+  </header>
+  <main id="app-main" class="main">
+    <div id="app-stage" class="stage"></div>
+    <div id="app-confirm" class="confirm" role="dialog" aria-live="polite">
+      <div id="confirm-title" class="confirm-title"></div>
+      <div id="confirm-body" class="confirm-body"></div>
+      <div class="confirm-actions">
+        <button id="confirm-cancel" type="button">Cancel</button>
+        <button id="confirm-ok" type="button" class="primary">Confirm</button>
+      </div>
+    </div>
+    <pre id="app-source" class="source"></pre>
+  </main>
+  <script type="module" src="/figure-host.js"></script>
+</body>
+</html>

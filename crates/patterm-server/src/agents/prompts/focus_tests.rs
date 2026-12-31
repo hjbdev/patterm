@@ -171,13 +171,9 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     script.log.lock().expect("log").push("start".to_owned());
                     if request["params"]["launch"]["context"]
                         .as_str()
-                        .is_some_and(|context| context.contains("figure_render"))
+                        .is_some_and(|context| context.contains("html_render"))
                     {
-                        script
-                            .log
-                            .lock()
-                            .expect("log")
-                            .push("native figures".into());
+                        script.log.lock().expect("log").push("html figures".into());
                     }
                     if *script.fail_start.lock().expect("fail start") {
                         Ok(json!({}))
@@ -1817,7 +1813,7 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .restart(&app, id, "project_a", false)
         .await
         .expect("single restart");
-    assert_eq!(count_op(&script, "native figures"), 2);
+    assert_eq!(count_op(&script, "html figures"), 2);
     let id = &again.process_id;
     assert_eq!(activity(&app, id).await, old);
     let (created, updated): (String, String) =
@@ -1880,9 +1876,9 @@ fn launch_instructions_follow_the_figure_switch() {
     let servers = ["lifeos".to_owned(), "linear_popdog".to_owned()];
     for code_mode in [None, Some(&[][..]), Some(&servers[..])] {
         let text = project("project", true, code_mode, false);
-        assert!(text.contains("figure_render") && !text.contains("html_render"));
+        assert!(text.contains("html_render") && !text.contains("figure_render"));
         let disabled = project("project", false, code_mode, false);
-        assert!(!disabled.contains("figure_render") && !disabled.contains("html_render"));
+        assert!(!disabled.contains("html_render") && !disabled.contains("figure_render"));
         assert_eq!(text.contains("execute"), code_mode.is_some());
         assert_eq!(
             text.contains("lifeos, linear_popdog"),
@@ -1895,7 +1891,7 @@ fn launch_instructions_follow_the_figure_switch() {
 }
 
 #[tokio::test]
-async fn waking_an_agent_from_before_the_switch_offers_native_figures() {
+async fn waking_an_agent_offers_html_figures() {
     let (app, _data, script) = test_app().await;
     seed_wake(&app).await.unwrap();
     sqlx::query(
@@ -1917,7 +1913,7 @@ async fn waking_an_agent_from_before_the_switch_offers_native_figures() {
         .await
         .unwrap();
     assert_eq!(count_op(&script, "start"), 1);
-    assert_eq!(count_op(&script, "native figures"), 1);
+    assert_eq!(count_op(&script, "html figures"), 1);
 }
 
 #[tokio::test]

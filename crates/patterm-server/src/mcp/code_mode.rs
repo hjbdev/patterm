@@ -1239,10 +1239,8 @@ async fn run_tool(
     });
     match outcome {
         Ok(mut value) => {
-            match name {
-                "html_render" => take_figure(&mut value, &mut run.figures, None),
-                "figure_render" => take_figure(&mut value, &mut run.figures, Some("native")),
-                _ => {}
+            if name == "html_render" {
+                take_figure(&mut value, &mut run.figures, None);
             }
             drop(run);
             take_images(&mut value, &images);

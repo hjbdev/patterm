@@ -155,25 +155,18 @@ pub const ROUTES: &[Route] = &[
         "settings_figure_templates",
     ),
     route("GET", "/api/figure-templates/page", "figure_template_page"),
+    route(
+        "GET",
+        "/api/figure-templates/example",
+        "figure_template_example",
+    ),
     route("GET", "/api/figures/{sha256}", "figure_get"),
-    // Native Rune figures, reached by `?host=` too so paired transcripts draw
-    // their stored pages and template versions from the owning host.
     route(
         "GET",
-        "/api/settings/native-figure-templates",
-        "settings_native_figure_templates",
+        "/api/figures/{sha256}/document",
+        "figure_document_get",
     ),
-    route(
-        "GET",
-        "/api/native-figure-templates/page",
-        "native_figure_template_page",
-    ),
-    route(
-        "GET",
-        "/api/native-figure-templates/example",
-        "native_figure_template_example",
-    ),
-    route("GET", "/api/native-figures/{sha256}", "native_figure_get"),
+    route("GET", "/api/figure-video/{sha256}", "figure_video_get"),
     // Sandboxed HTML MCP Apps folded into Figures, reached by `?host=` for
     // paired transcripts and pinned to the owning host's MCP server.
     route("GET", "/api/mcp-apps/{sha256}", "mcp_app_get"),

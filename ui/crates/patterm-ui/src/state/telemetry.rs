@@ -322,7 +322,7 @@ pub(super) fn page_name(s: &AppState) -> &'static str {
             }
         }
         Tab::Terminal => "process",
-        Tab::Diff | Tab::Figure => {
+        Tab::Diff => {
             if s.selected_session_id.is_some() {
                 "agent"
             } else {

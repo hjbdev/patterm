@@ -286,6 +286,7 @@ mod imp {
             && let Some(dir) = exe.parent()
         {
             for candidate in [
+                dir.join("../Helpers/patterm-browser-engine.app/Contents/MacOS").join(bin_name),
                 dir.join(bin_name),
                 dir.join("browser-engine").join(bin_name),
                 dir.join("browser-engine/Contents/MacOS").join(bin_name),
