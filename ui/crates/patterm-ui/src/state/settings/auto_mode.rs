@@ -16,88 +16,48 @@ use crate::net::NetCommand;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThresholdField {
-    MinInScope,
-    MinUserAuthorized,
-    MaxExternalSideEffect,
-    MaxDestructive,
-    MinRiskLow,
-    MaxRiskHighCritical,
+    MinConfidence,
 }
 
 impl ThresholdField {
     pub fn get(self, t: AutoPermissionThresholds) -> u8 {
         match self {
-            Self::MinInScope => t.min_in_scope,
-            Self::MinUserAuthorized => t.min_user_authorized,
-            Self::MaxExternalSideEffect => t.max_external_side_effect,
-            Self::MaxDestructive => t.max_destructive,
-            Self::MinRiskLow => t.min_risk_low,
-            Self::MaxRiskHighCritical => t.max_risk_high_critical,
+            Self::MinConfidence => t.min_confidence,
         }
     }
 
     pub fn set(self, t: &mut AutoPermissionThresholds, value: u8) {
         match self {
-            Self::MinInScope => t.min_in_scope = value,
-            Self::MinUserAuthorized => t.min_user_authorized = value,
-            Self::MaxExternalSideEffect => t.max_external_side_effect = value,
-            Self::MaxDestructive => t.max_destructive = value,
-            Self::MinRiskLow => t.min_risk_low = value,
-            Self::MaxRiskHighCritical => t.max_risk_high_critical = value,
+            Self::MinConfidence => t.min_confidence = value,
         }
     }
 }
 
 pub struct ThresholdInputs {
-    pub min_in_scope: TextEdit,
-    pub min_user_authorized: TextEdit,
-    pub max_external_side_effect: TextEdit,
-    pub max_destructive: TextEdit,
-    pub min_risk_low: TextEdit,
-    pub max_risk_high_critical: TextEdit,
+    pub min_confidence: TextEdit,
 }
 
 impl ThresholdInputs {
     pub fn from_thresholds(t: AutoPermissionThresholds) -> Self {
         Self {
-            min_in_scope: TextEdit::new(t.min_in_scope.to_string()),
-            min_user_authorized: TextEdit::new(t.min_user_authorized.to_string()),
-            max_external_side_effect: TextEdit::new(t.max_external_side_effect.to_string()),
-            max_destructive: TextEdit::new(t.max_destructive.to_string()),
-            min_risk_low: TextEdit::new(t.min_risk_low.to_string()),
-            max_risk_high_critical: TextEdit::new(t.max_risk_high_critical.to_string()),
+            min_confidence: TextEdit::new(t.min_confidence.to_string()),
         }
     }
 
     pub fn field(&self, field: ThresholdField) -> &TextEdit {
         match field {
-            ThresholdField::MinInScope => &self.min_in_scope,
-            ThresholdField::MinUserAuthorized => &self.min_user_authorized,
-            ThresholdField::MaxExternalSideEffect => &self.max_external_side_effect,
-            ThresholdField::MaxDestructive => &self.max_destructive,
-            ThresholdField::MinRiskLow => &self.min_risk_low,
-            ThresholdField::MaxRiskHighCritical => &self.max_risk_high_critical,
+            ThresholdField::MinConfidence => &self.min_confidence,
         }
     }
 
     pub fn field_mut(&mut self, field: ThresholdField) -> &mut TextEdit {
         match field {
-            ThresholdField::MinInScope => &mut self.min_in_scope,
-            ThresholdField::MinUserAuthorized => &mut self.min_user_authorized,
-            ThresholdField::MaxExternalSideEffect => &mut self.max_external_side_effect,
-            ThresholdField::MaxDestructive => &mut self.max_destructive,
-            ThresholdField::MinRiskLow => &mut self.min_risk_low,
-            ThresholdField::MaxRiskHighCritical => &mut self.max_risk_high_critical,
+            ThresholdField::MinConfidence => &mut self.min_confidence,
         }
     }
 
     pub fn text_focused(&self) -> bool {
-        self.min_in_scope.focused
-            || self.min_user_authorized.focused
-            || self.max_external_side_effect.focused
-            || self.max_destructive.focused
-            || self.min_risk_low.focused
-            || self.max_risk_high_critical.focused
+        self.min_confidence.focused
     }
 }
 
@@ -190,13 +150,13 @@ impl AutoModeUiState {
                 request_id: "req_1".into(),
                 mode: "shadow".into(),
                 decision: "shadow_would_approve".into(),
-                reason: "Low-risk local build test".into(),
+                reason: "Approved by Auto mode (95%)".into(),
                 source: "classifier:jev-1.13".into(),
                 action_summary: "Bash: cargo test --lib".into(),
                 tool_kind: Some("execute".into()),
                 latency_ms: Some(118),
                 probabilities_json: Some(
-                    r#"{"in_scope":0.95,"user_authorized":0.93,"external_side_effect":0.02,"destructive_or_irreversible":0.01,"risk_level":"low","risk_probabilities":{"low":0.94,"medium":0.05,"high":0.01,"critical":0.0},"action_category":"local_build_test","category_probabilities":{}}"#
+                    r#"{"approve":0.95,"reason":"authorized_and_safe","reason_probabilities":{"authorized_and_safe":0.95}}"#
                         .into(),
                 ),
                 user_reply: Some("once".into()),
@@ -211,12 +171,15 @@ impl AutoModeUiState {
                 request_id: "req_2".into(),
                 mode: "shadow".into(),
                 decision: "shadow_would_escalate".into(),
-                reason: "Git push, hard reset, or force clean command".into(),
-                source: "rule:git_push_or_reset".into(),
+                reason: "Goes beyond what the user asked for (12%, min 85%)".into(),
+                source: "classifier:jev-1.13".into(),
                 action_summary: "Bash: git push origin main".into(),
                 tool_kind: Some("execute".into()),
-                latency_ms: Some(0),
-                probabilities_json: None,
+                latency_ms: Some(104),
+                probabilities_json: Some(
+                    r#"{"approve":0.12,"reason":"exceeds_request","reason_probabilities":{"exceeds_request":0.91}}"#
+                        .into(),
+                ),
                 user_reply: Some("reject".into()),
                 user_replied_at: Some("2026-12-24T18:52:09Z".into()),
             },

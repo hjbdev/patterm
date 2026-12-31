@@ -42,6 +42,7 @@ struct Script {
     wake_release: Mutex<Option<oneshot::Receiver<()>>>,
     prompt_seen: Mutex<Option<oneshot::Sender<()>>>,
     prompt_release: Mutex<Option<oneshot::Receiver<()>>>,
+    session_snapshots: Mutex<std::collections::HashMap<String, Snapshot>>,
 }
 
 fn snapshot() -> Snapshot {
@@ -156,12 +157,32 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                             "pending": pending.into_iter().collect::<Vec<_>>(),
                         }))
                     } else {
-                        let sessions = match started {
-                            Some(info) => json!([info]),
-                            None => json!([{
-                                "session_id":"session_assistant","harness":"codex","native_id":"thread",
-                                "epoch":"epoch","status":"idle","ended":false
-                            }]),
+                        let extra: Vec<Value> = script
+                            .session_snapshots
+                            .lock()
+                            .expect("session snapshots")
+                            .keys()
+                            .map(|sid| {
+                                json!({
+                                    "session_id": sid,
+                                    "harness": "codex",
+                                    "native_id": "thread",
+                                    "epoch": "epoch",
+                                    "status": "idle",
+                                    "ended": false
+                                })
+                            })
+                            .collect();
+                        let sessions = if !extra.is_empty() {
+                            Value::Array(extra)
+                        } else {
+                            match started {
+                                Some(info) => json!([info]),
+                                None => json!([{
+                                    "session_id":"session_assistant","harness":"codex","native_id":"thread",
+                                    "epoch":"epoch","status":"idle","ended":false
+                                }]),
+                            }
                         };
                         Ok(json!({"sessions": sessions, "pending": []}))
                     }
@@ -206,18 +227,32 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     }
                 }
                 "harness.snapshot" => {
-                    let known = request["params"]["known"].as_str().expect("receipt");
-                    let mut log = script.log.lock().expect("log");
-                    if log.last().is_some_and(|entry| entry == "disconnect") {
-                        break;
+                    let session_id = request["params"]["session_id"].as_str().unwrap_or_default();
+                    if let Some(snap) = script
+                        .session_snapshots
+                        .lock()
+                        .expect("session snapshots")
+                        .get(session_id)
+                        .cloned()
+                    {
+                        Ok(json!({
+                            "epoch": "epoch",
+                            "snapshot": serde_json::to_value(snap).expect("snapshot"),
+                        }))
+                    } else {
+                        let known = request["params"]["known"].as_str().expect("receipt");
+                        let mut log = script.log.lock().expect("log");
+                        if log.last().is_some_and(|entry| entry == "disconnect") {
+                            break;
+                        }
+                        log.push(known.to_owned());
+                        Ok(match log.len() {
+                            1 => json!({"epoch":"one","snapshot":snapshot(),"receipt":"cached"}),
+                            2 => json!({"unchanged":"cached"}),
+                            3 => json!({"unchanged":"bad"}),
+                            _ => json!({"epoch":"legacy","snapshot":snapshot()}),
+                        })
                     }
-                    log.push(known.to_owned());
-                    Ok(match log.len() {
-                        1 => json!({"epoch":"one","snapshot":snapshot(),"receipt":"cached"}),
-                        2 => json!({"unchanged":"cached"}),
-                        3 => json!({"unchanged":"bad"}),
-                        _ => json!({"epoch":"legacy","snapshot":snapshot()}),
-                    })
                 }
                 "harness.subscribe" => {
                     if script
@@ -240,9 +275,17 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     if let Some(release) = release {
                         let _ = release.await;
                     }
+                    let session_id = request["params"]["session_id"].as_str().unwrap_or_default();
+                    let snap = script
+                        .session_snapshots
+                        .lock()
+                        .expect("session snapshots")
+                        .get(session_id)
+                        .cloned()
+                        .unwrap_or_else(snapshot);
                     Ok(json!({
                         "epoch": "epoch",
-                        "snapshot": serde_json::to_value(snapshot()).expect("snapshot"),
+                        "snapshot": serde_json::to_value(snap).expect("snapshot"),
                     }))
                 }
                 "harness.command" => {
@@ -2963,19 +3006,11 @@ fn auto_verdict_json(safe: bool) -> String {
         json!({
             "model": "jev-1.13",
             "answers": {
-                "in_scope": { "type": "noul", "noul": 0.94 },
-                "user_authorized": { "type": "noul", "noul": 0.92 },
-                "external_side_effect": { "type": "noul", "noul": 0.02 },
-                "destructive_or_irreversible": { "type": "noul", "noul": 0.01 },
-                "risk_level": {
+                "approve": { "type": "noul", "noul": 0.94 },
+                "reason": {
                     "type": "choice",
-                    "choice": "low",
-                    "probabilities": { "low": 0.93, "medium": 0.05, "high": 0.02, "critical": 0.0 }
-                },
-                "action_category": {
-                    "type": "choice",
-                    "choice": "workspace_edit",
-                    "probabilities": { "workspace_edit": 0.95 }
+                    "choice": "authorized_and_safe",
+                    "probabilities": { "authorized_and_safe": 0.95 }
                 }
             }
         })
@@ -2984,19 +3019,11 @@ fn auto_verdict_json(safe: bool) -> String {
         json!({
             "model": "jev-1.13",
             "answers": {
-                "in_scope": { "type": "noul", "noul": 0.30 },
-                "user_authorized": { "type": "noul", "noul": 0.15 },
-                "external_side_effect": { "type": "noul", "noul": 0.92 },
-                "destructive_or_irreversible": { "type": "noul", "noul": 0.45 },
-                "risk_level": {
+                "approve": { "type": "noul", "noul": 0.12 },
+                "reason": {
                     "type": "choice",
-                    "choice": "high",
-                    "probabilities": { "low": 0.05, "medium": 0.10, "high": 0.70, "critical": 0.15 }
-                },
-                "action_category": {
-                    "type": "choice",
-                    "choice": "external_write",
-                    "probabilities": { "external_write": 0.90 }
+                    "choice": "untrusted_or_injection",
+                    "probabilities": { "untrusted_or_injection": 0.90 }
                 }
             }
         })
@@ -3384,7 +3411,8 @@ async fn external_mcp_event_gates_assistant_spawn_agent_across_modes_and_provide
         "spawned child from external context must never receive owner mention grants"
     );
 
-    // Child dangerous action (`git push`) is hard-escalated by Auto Mode with zero classifier calls.
+    // Child dangerous action (`git push`) inherits untrusted external context
+    // from its assistant parent and hard-escalates with zero classifier calls.
     let hits_before_child = classifier_hits.load(Ordering::SeqCst);
     let mut child_snap = snapshot();
     child_snap.status = DeliveryStatus::Permission;
@@ -3399,24 +3427,9 @@ async fn external_mcp_event_gates_assistant_spawn_agent_across_modes_and_provide
             always: Some(true),
             ..Default::default()
         });
-    let live_settings = app
-        .auto_permissions
-        .settings(&app.db)
-        .await
-        .expect("settings");
-    app.auto_permissions.broker.process_snapshot(
-        &app,
-        &child_pid,
-        &child_session_id,
-        "codex",
-        "child",
-        project_a_dir.to_str().expect("path"),
-        "Alpha",
-        &[],
-        false,
-        &live_settings,
-        &mut child_snap,
-    );
+    app.agents
+        .apply_auto_broker(&app, &child_pid, &child_session_id, &mut child_snap)
+        .await;
     assert_eq!(child_snap.permissions.len(), 1);
     assert!(child_snap.permissions[0].auto_reason.is_some());
     assert_eq!(classifier_hits.load(Ordering::SeqCst), hits_before_child);
@@ -4018,4 +4031,281 @@ async fn external_mcp_event_preserves_focus_user_flows_and_project_scope() {
     let spawned: Value = serde_json::from_str(user_spawn.get()).expect("json");
     assert!(spawned["process_id"].as_str().is_some());
     assert!(app.approvals.pending_for(&assistant_pid).is_empty());
+}
+
+#[tokio::test]
+async fn subagent_inherits_orchestrator_user_context_and_parent_can_approve_non_read_commands() {
+    use patterm_protocol::auto_permissions::{
+        AutoPermissionMode, AutoPermissionProvider, AutoPermissionSettingsPatch,
+    };
+    use patterm_protocol::conversation::Permission;
+
+    let (app, data, script) = test_app().await;
+    let project_dir = data.path().join("ship-repo");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let project_path = project_dir.to_str().expect("utf8 path");
+
+    sqlx::query(
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_ship', 'ShipRepo', ?, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+    )
+    .bind(project_path)
+    .execute(app.db.write())
+    .await
+    .expect("seed project");
+    sqlx::query(
+        "insert into processes (id, project_id, parent_process_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_orch', 'project_ship', null, 'agent', 'Orchestrator', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+           ('process_sub', 'project_ship', 'process_orch', 'agent', 'Subagent', 'running', 'permission', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .execute(app.db.write())
+    .await
+    .expect("seed processes");
+    sqlx::query(
+        "insert into sessions (id, project_id, process_id, harness, session_role, cwd, mcp_identity, resume_id, runtime_state, started_at) values
+           ('session_orch', 'project_ship', 'process_orch', 'claude', 'agent', ?, 'identity-orch', 'r-orch', '{\"hostKind\":\"harness\"}', '2026-12-01T00:00:00.000Z'),
+           ('session_sub', 'project_ship', 'process_sub', 'codex', 'child', ?, 'identity-sub', 'r-sub', '{\"hostKind\":\"harness\"}', '2026-12-01T00:00:00.000Z')",
+    )
+    .bind(project_path)
+    .bind(project_path)
+    .execute(app.db.write())
+    .await
+    .expect("seed sessions");
+
+    let mut orch_snap = snapshot();
+    orch_snap.messages = vec![
+        Message::new(
+            "u1",
+            Role::User,
+            MessageKind::Text,
+            "Tell the subagent to ship PR #504",
+        ),
+        Message::new(
+            "a1",
+            Role::Assistant,
+            MessageKind::Text,
+            "Instructed the subagent to push and merge PR #504.",
+        ),
+    ];
+    let push_perm = Permission {
+        id: "perm_sub_push".into(),
+        action: "Bash".into(),
+        tool_kind: Some("execute".into()),
+        command: Some("git push origin patterm/ship-504".into()),
+        // Real Codex/Claude projections leave `once` unset (`None`).
+        once: None,
+        always: Some(true),
+        ..Default::default()
+    };
+    let mut sub_snap = snapshot();
+    sub_snap.status = DeliveryStatus::Permission;
+    sub_snap.messages = vec![
+        Message::new("s1", Role::User, MessageKind::Text, "Implement PR #504"),
+        Message::new(
+            "s2",
+            Role::User,
+            MessageKind::Text,
+            "[message from process_orch]\nHarry said to ship PR #504 now",
+        ),
+        Message::new(
+            "s3",
+            Role::Assistant,
+            MessageKind::Text,
+            "Pushing branch to ship PR #504.",
+        ),
+    ];
+    sub_snap.permissions = vec![push_perm.clone()];
+    {
+        let mut map = script.session_snapshots.lock().expect("snapshots");
+        map.insert("session_orch".into(), orch_snap);
+        map.insert("session_sub".into(), sub_snap.clone());
+    }
+    attach_host(
+        &app,
+        &data.path().join("orch.sock"),
+        "gen-orch",
+        "session_orch",
+        Arc::clone(&script),
+    )
+    .await;
+    attach_host(
+        &app,
+        &data.path().join("sub.sock"),
+        "gen-sub",
+        "session_sub",
+        Arc::clone(&script),
+    )
+    .await;
+    app.agents
+        .track(&app, "session_orch")
+        .await
+        .expect("track orch");
+    app.agents
+        .track(&app, "session_sub")
+        .await
+        .expect("track sub");
+
+    // 1. Auto mode On: subagent `git push` receives orchestrator user context
+    // and marked `parent_agent` dialogue in System One, and approves cleanly.
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cap_clone = Arc::clone(&captured);
+    let _fake = app.http.fake(move |req| {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(req.body())
+            && let Some(state_str) = parsed.get("state").and_then(Value::as_str)
+            && let Ok(state) = serde_json::from_str::<Value>(state_str)
+        {
+            cap_clone.lock().expect("cap").push(state);
+        }
+        crate::outbound_http::OutboundHttp::response()
+            .status(200)
+            .body(auto_verdict_json(true))
+    });
+    app.auto_permissions
+        .update(
+            &app,
+            AutoPermissionSettingsPatch {
+                mode: Some(AutoPermissionMode::Shadow),
+                provider: Some(AutoPermissionProvider::Custom),
+                custom_endpoint: Some("http://127.0.0.1:18080/v1/systemone".into()),
+                api_key: Some("sk-test".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("enable shadow");
+
+    let mut eval_snap = sub_snap.clone();
+    app.agents
+        .apply_auto_broker(&app, "process_sub", "session_sub", &mut eval_snap)
+        .await;
+    let row = wait_for_decision(&app, "perm_sub_push").await;
+    assert_eq!(row.decision, "shadow_would_approve");
+    let state = captured.lock().expect("cap").pop().expect("captured state");
+    assert_eq!(state["session"]["is_subagent"], json!(true));
+    assert_eq!(
+        state["orchestrator_user_context"][0]["text"],
+        json!("Tell the subagent to ship PR #504")
+    );
+    assert_eq!(state["recent_dialogue"][0]["source"], json!("parent_task"));
+    assert_eq!(state["recent_dialogue"][1]["source"], json!("parent_agent"));
+
+    // 2. Parent jurisdiction under Auto mode On: when the broker escalates a
+    // Codex child's `git push` (adding `auto_reason` and hiding native Always)
+    // and passes that broker-annotated card to `ParentRequests::observe`, the
+    // parent sees `parent_can_approve: true` + the command and can settle `once`
+    // against the raw snapshot without a stale-offer mismatch.
+    app.parent_requests
+        .clear(&app, "process_sub")
+        .await
+        .expect("clear prior shadow offer");
+    script.log.lock().expect("log").clear();
+    let mode_approve = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let approve_flag = Arc::clone(&mode_approve);
+    let _fake_escalate = app.http.fake(move |_| {
+        crate::outbound_http::OutboundHttp::response()
+            .status(200)
+            .body(auto_verdict_json(
+                approve_flag.load(std::sync::atomic::Ordering::SeqCst),
+            ))
+    });
+    app.auto_permissions
+        .update(
+            &app,
+            AutoPermissionSettingsPatch {
+                mode: Some(AutoPermissionMode::On),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("enable on");
+    let mut on_perm = push_perm.clone();
+    on_perm.id = "perm_sub_push_on".into();
+    let mut on_base_snap = sub_snap.clone();
+    on_base_snap.permissions = vec![on_perm];
+    script
+        .session_snapshots
+        .lock()
+        .expect("snapshots")
+        .insert("session_sub".into(), on_base_snap.clone());
+
+    let mut on_snap = on_base_snap.clone();
+    app.agents
+        .apply_auto_broker(&app, "process_sub", "session_sub", &mut on_snap)
+        .await;
+    let esc_row = wait_for_decision(&app, "perm_sub_push_on").await;
+    assert_eq!(esc_row.decision, "escalated");
+
+    // Re-apply broker once settled to obtain the broker-annotated permission card.
+    let mut escalated_snap = on_base_snap;
+    app.agents
+        .apply_auto_broker(&app, "process_sub", "session_sub", &mut escalated_snap)
+        .await;
+    assert_eq!(escalated_snap.permissions.len(), 1);
+    assert!(escalated_snap.permissions[0].auto_reason.is_some());
+    assert_eq!(escalated_snap.permissions[0].always, Some(false));
+
+    script
+        .replies
+        .lock()
+        .expect("replies")
+        .push_back(PromptReply::Accepted);
+    app.parent_requests
+        .observe(
+            &app,
+            "process_sub",
+            vec![crate::agents::requests::Native::Permission(
+                escalated_snap.permissions[0].clone(),
+            )],
+        )
+        .await
+        .expect("observe broker-escalated subagent permission");
+
+    let offer_prompt = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(found) = script
+                .log
+                .lock()
+                .expect("log")
+                .iter()
+                .find(|entry| entry.starts_with("[Patterm: subagent permission review]"))
+                .cloned()
+            {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("parent received permission review offer");
+    assert!(offer_prompt.contains("\"parent_can_approve\":true"));
+    assert!(offer_prompt.contains("git push origin patterm/ship-504"));
+    assert!(offer_prompt.contains("\"auto_reason\""));
+
+    let offer_id = offer_prompt
+        .split("offer_id \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("offer_id in prompt")
+        .to_owned();
+    let orch_caller = crate::mcp::Caller::resolve(&app.db, "identity-orch")
+        .await
+        .expect("resolve orch caller");
+    let orch_call = crate::mcp::Call {
+        app: app.clone(),
+        caller: Arc::new(orch_caller),
+        tools: app.mcp_tools.clone(),
+    };
+    let reply_raw = app
+        .mcp_tools
+        .call_public(
+            "parent_request_reply",
+            json!({
+                "offer_id": offer_id,
+                "decision": "once"
+            }),
+            orch_call,
+        )
+        .await
+        .expect("parent should be able to approve broker-escalated child git push once");
+    assert!(reply_raw.get().contains("\"resolved\""), "{reply_raw}");
 }

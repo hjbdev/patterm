@@ -14,7 +14,7 @@ use crate::ds::{self, r, ty};
 use crate::state::settings::auto_mode::ThresholdField;
 use crate::state::{AppState, ConnState};
 
-const INTRO: &str = "When enabled, Patterm centrally owns permission approvals across your integrated harnesses and code-mode MCP tools. Harnesses are forced into ask-Patterm mode, deterministic rules block destructive or secret-bearing actions before any network call, and uncertain requests fail closed to your permission card.";
+const INTRO: &str = "When enabled, Patterm centrally owns permission approvals across your integrated harnesses and code-mode MCP tools. Harnesses are forced into ask-Patterm mode, System One judges each request against your conversation intent and safety, plans/automations/secret-bearing payloads always escalate, and anything uncertain fails closed to your permission card.";
 
 pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     let c = ds::c();
@@ -350,7 +350,7 @@ pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         .child(settings_row_with(
             "Threshold preset",
             Some(
-                "Conservative tightens every gate. Balanced expects low risk. Permissive allows medium-risk local work while keeping high/critical and hard safety rules blocked."
+                "Controls how confident System One must be that an action matches your request and is safe before auto-approving once."
                     .into(),
             ),
             Some(preset_below),
@@ -359,9 +359,9 @@ pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             fit,
         ))
         .child(settings_row(
-            "Fine-tune thresholds",
+            "Fine-tune threshold",
             Some(
-                "Override individual classifier percentage gates (0–100%). Deterministic hard-escalate rules still run first."
+                "Override the minimum approval confidence percentage (0–100%). Plans, automations, and secret-bearing payloads still always ask."
                     .into(),
             ),
             threshold_actions,
@@ -370,97 +370,62 @@ pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         ));
 
     if ui.thresholds_expanded {
-        let mut grid = col()
+        let field = ThresholdField::MinConfidence;
+        let id = "min-confidence";
+        let title = "Min confidence (%)";
+        let desc = "Minimum System One confidence that the action fulfils your request and is safe to approve once.";
+        let cur = field.get(effective);
+        let ctrl = row()
+            .key(format!("settings-auto-mode-threshold-{id}"))
+            .gap(6.0)
+            .center_y()
+            .child(
+                forms::compact_outline_button(
+                    "−",
+                    busy || cur == 0,
+                    move |st: &mut AppState| st.settings_auto_mode_step_threshold(field, -5),
+                    k,
+                )
+                .key(format!("settings-auto-mode-threshold-{id}-dec")),
+            )
+            .child(
+                TextInput::new(ui.thresholds.field(field))
+                    .label(title)
+                    .placeholder("0")
+                    .width(Some(64.0))
+                    .height(32.0)
+                    .disabled(busy)
+                    .on_edit(move |st: &mut AppState| {
+                        st.settings.auto_mode.thresholds.field_mut(field)
+                    })
+                    .on_submit(move |st: &mut AppState, _| {
+                        st.settings_auto_mode_apply_threshold_input(field)
+                    })
+                    .on_blur(move |st: &mut AppState, _| {
+                        st.settings_auto_mode_apply_threshold_input(field)
+                    })
+                    .build(k)
+                    .key(format!("settings-auto-mode-threshold-{id}-input")),
+            )
+            .child(text("%").font(ty::caption()).color(c.text_muted).single_line())
+            .child(
+                forms::compact_outline_button(
+                    "+",
+                    busy || cur >= 100,
+                    move |st: &mut AppState| st.settings_auto_mode_step_threshold(field, 5),
+                    k,
+                )
+                .key(format!("settings-auto-mode-threshold-{id}-inc")),
+            );
+        let grid = col()
             .key("settings-auto-mode-thresholds-panel")
             .w_full()
             .gap(14.0)
             .px(14.0)
             .py(12.0)
             .radius(r::LG)
-            .border(1.0, c.border);
-        for (field, id, title, desc) in [
-            (
-                ThresholdField::MinInScope,
-                "min-in-scope",
-                "Min in-scope (%)",
-                "Minimum confidence that the action matches the user's current request.",
-            ),
-            (
-                ThresholdField::MinUserAuthorized,
-                "min-user-authorized",
-                "Min user-authorized (%)",
-                "Minimum confidence that a developer expects Auto mode to run this without asking.",
-            ),
-            (
-                ThresholdField::MaxExternalSideEffect,
-                "max-external",
-                "Max external side effect (%)",
-                "Maximum allowed probability of mutating state outside the local workspace.",
-            ),
-            (
-                ThresholdField::MaxDestructive,
-                "max-destructive",
-                "Max destructive (%)",
-                "Maximum allowed probability of destructive or irreversible impact.",
-            ),
-            (
-                ThresholdField::MinRiskLow,
-                "min-risk-low",
-                "Min low-risk (%)",
-                "Minimum low-risk probability. Set to 0% to allow medium-risk actions when high/critical stays below its cap.",
-            ),
-            (
-                ThresholdField::MaxRiskHighCritical,
-                "max-risk-high-critical",
-                "Max high + critical risk (%)",
-                "Maximum combined probability of high or critical risk.",
-            ),
-        ] {
-            let cur = field.get(effective);
-            let ctrl = row()
-                .key(format!("settings-auto-mode-threshold-{id}"))
-                .gap(6.0)
-                .center_y()
-                .child(
-                    forms::compact_outline_button(
-                        "−",
-                        busy || cur == 0,
-                        move |st: &mut AppState| st.settings_auto_mode_step_threshold(field, -5),
-                        k,
-                    )
-                    .key(format!("settings-auto-mode-threshold-{id}-dec")),
-                )
-                .child(
-                    TextInput::new(ui.thresholds.field(field))
-                        .label(title)
-                        .placeholder("0")
-                        .width(Some(64.0))
-                        .height(32.0)
-                        .disabled(busy)
-                        .on_edit(move |st: &mut AppState| {
-                            st.settings.auto_mode.thresholds.field_mut(field)
-                        })
-                        .on_submit(move |st: &mut AppState, _| {
-                            st.settings_auto_mode_apply_threshold_input(field)
-                        })
-                        .on_blur(move |st: &mut AppState, _| {
-                            st.settings_auto_mode_apply_threshold_input(field)
-                        })
-                        .build(k)
-                        .key(format!("settings-auto-mode-threshold-{id}-input")),
-                )
-                .child(text("%").font(ty::caption()).color(c.text_muted).single_line())
-                .child(
-                    forms::compact_outline_button(
-                        "+",
-                        busy || cur >= 100,
-                        move |st: &mut AppState| st.settings_auto_mode_step_threshold(field, 5),
-                        k,
-                    )
-                    .key(format!("settings-auto-mode-threshold-{id}-inc")),
-                );
-            grid = grid.child(settings_row(title, Some(desc.into()), ctrl, false, fit));
-        }
+            .border(1.0, c.border)
+            .child(settings_row(title, Some(desc.into()), ctrl, false, fit));
         policy = policy.child(grid);
     }
 
@@ -686,15 +651,7 @@ pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
 }
 
 fn format_threshold_summary(t: AutoPermissionThresholds) -> String {
-    format!(
-        "scope ≥{}% · auth ≥{}% · ext ≤{}% · destr ≤{}% · low ≥{}% · hi+crit ≤{}%",
-        t.min_in_scope,
-        t.min_user_authorized,
-        t.max_external_side_effect,
-        t.max_destructive,
-        t.min_risk_low,
-        t.max_risk_high_critical,
-    )
+    format!("confidence ≥{}%", t.min_confidence)
 }
 
 fn format_probabilities_line(raw: &str) -> Option<String> {
@@ -702,8 +659,18 @@ fn format_probabilities_line(raw: &str) -> Option<String> {
     let pct = |key: &str| {
         v.get(key)
             .and_then(serde_json::Value::as_f64)
+            .filter(|f| f.is_finite())
             .map(|f| (f * 100.0).round() as u32)
     };
+    if let Some(approve) = pct("approve") {
+        let reason = v
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(|r| r.replace('_', " "))
+            .unwrap_or_else(|| "unknown".to_owned());
+        return Some(format!("approve {approve}% · {reason}"));
+    }
+    // Legacy historical rows stored before the single-verdict classifier format.
     let in_scope = pct("in_scope")?;
     let user_auth = pct("user_authorized")?;
     let ext = pct("external_side_effect")?;

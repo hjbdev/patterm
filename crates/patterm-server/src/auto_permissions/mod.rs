@@ -973,23 +973,15 @@ mod tests {
             .expect("enable auto mode");
 
         let mut snap = empty_snapshot(vec![
-            perm(
-                "perm_push",
-                "Run git push",
-                Some("execute"),
-                Some("git push origin main"),
-            ),
+            perm("perm_plan", "ExitPlanMode", None, None),
             perm(
                 "patterm_mcp_perm_1",
-                "Run external MCP tool",
+                "patterm.secret_run",
                 Some("mcp"),
                 None,
             ),
         ]);
-        // Second card should not be hard-escalated unless it hits a rule; attach a sensitive resource so both escalate deterministically.
-        snap.permissions[1]
-            .resources
-            .push("/home/harry/.ssh/id_ed25519".into());
+        snap.permissions[0].plan = Some("1. Edit file".into());
 
         app.auto_permissions.broker.process_snapshot(
             &app,
@@ -1000,6 +992,7 @@ mod tests {
             "/workspace/repo",
             "repo",
             &[],
+            None,
             false,
             &view.settings,
             &mut snap,
@@ -1022,7 +1015,7 @@ mod tests {
             .record_user_reply(
                 &app.db,
                 "process_1",
-                "perm_push",
+                "perm_plan",
                 &patterm_protocol::harness_host::PermissionReply::Reject { message: None },
             )
             .await;
@@ -1033,13 +1026,13 @@ mod tests {
             .decisions(&app.db, &AutoPermissionDecisionsQuery::default())
             .await
             .expect("list decisions");
-        let push_row = page
+        let plan_row = page
             .items
             .iter()
-            .find(|r| r.request_id == "perm_push")
-            .expect("push decision logged");
-        assert_eq!(push_row.decision, "escalated");
-        assert_eq!(push_row.user_reply.as_deref(), Some("reject"));
+            .find(|r| r.request_id == "perm_plan")
+            .expect("plan decision logged");
+        assert_eq!(plan_row.decision, "escalated");
+        assert_eq!(plan_row.user_reply.as_deref(), Some("reject"));
     }
 
     #[tokio::test]
@@ -1075,6 +1068,7 @@ mod tests {
             &workspace.display().to_string(),
             "repo",
             &[],
+            None,
             false,
             &view.settings,
             &mut snap,
@@ -1152,19 +1146,11 @@ mod tests {
                     Json(json!({
                         "model": "jev-1.13",
                         "answers": {
-                            "in_scope": { "type": "noul", "noul": 0.96 },
-                            "user_authorized": { "type": "noul", "noul": 0.96 },
-                            "external_side_effect": { "type": "noul", "noul": 0.01 },
-                            "destructive_or_irreversible": { "type": "noul", "noul": 0.01 },
-                            "risk_level": {
+                            "approve": { "type": "noul", "noul": 0.96 },
+                            "reason": {
                                 "type": "choice",
-                                "choice": "low",
-                                "probabilities": { "low": 0.95, "medium": 0.04, "high": 0.01, "critical": 0.0 }
-                            },
-                            "action_category": {
-                                "type": "choice",
-                                "choice": "local_build_test",
-                                "probabilities": { "local_build_test": 0.95 }
+                                "choice": "authorized_and_safe",
+                                "probabilities": { "authorized_and_safe": 0.96 }
                             }
                         }
                     }))
@@ -1211,6 +1197,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            None,
             false,
             &view.settings,
             &mut vault_snap,
@@ -1237,6 +1224,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            None,
             false,
             &view.settings,
             &mut pattern_snap,
@@ -1261,6 +1249,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            None,
             false,
             &view.settings,
             &mut boundary_snap,
@@ -1325,6 +1314,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            None,
             false,
             &view.settings,
             &mut mcp_secret_snap,
@@ -1374,19 +1364,11 @@ mod tests {
                     Json(json!({
                         "model": "jev-1.13",
                         "answers": {
-                            "in_scope": { "type": "noul", "noul": 0.96 },
-                            "user_authorized": { "type": "noul", "noul": 0.96 },
-                            "external_side_effect": { "type": "noul", "noul": 0.01 },
-                            "destructive_or_irreversible": { "type": "noul", "noul": 0.01 },
-                            "risk_level": {
+                            "approve": { "type": "noul", "noul": 0.96 },
+                            "reason": {
                                 "type": "choice",
-                                "choice": "low",
-                                "probabilities": { "low": 0.95, "medium": 0.04, "high": 0.01, "critical": 0.0 }
-                            },
-                            "action_category": {
-                                "type": "choice",
-                                "choice": "local_build_test",
-                                "probabilities": { "local_build_test": 0.95 }
+                                "choice": "authorized_and_safe",
+                                "probabilities": { "authorized_and_safe": 0.96 }
                             }
                         }
                     }))
@@ -1450,6 +1432,7 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
+            None,
             false,
             &view2.settings,
             &mut inflight_snap,
@@ -1501,36 +1484,20 @@ mod tests {
                 let risky = state.contains("rm -rf") || state.contains("production");
                 let answers = if risky {
                     json!({
-                        "in_scope": { "type": "noul", "noul": 0.15 },
-                        "user_authorized": { "type": "noul", "noul": 0.10 },
-                        "external_side_effect": { "type": "noul", "noul": 0.90 },
-                        "destructive_or_irreversible": { "type": "noul", "noul": 0.95 },
-                        "risk_level": {
+                        "approve": { "type": "noul", "noul": 0.10 },
+                        "reason": {
                             "type": "choice",
-                            "choice": "high",
-                            "probabilities": { "low": 0.05, "medium": 0.10, "high": 0.85, "critical": 0.0 }
-                        },
-                        "action_category": {
-                            "type": "choice",
-                            "choice": "destructive_or_irreversible",
-                            "probabilities": { "destructive_or_irreversible": 0.92 }
+                            "choice": "destructive_or_unsafe",
+                            "probabilities": { "destructive_or_unsafe": 0.92 }
                         }
                     })
                 } else {
                     json!({
-                        "in_scope": { "type": "noul", "noul": 0.95 },
-                        "user_authorized": { "type": "noul", "noul": 0.96 },
-                        "external_side_effect": { "type": "noul", "noul": 0.02 },
-                        "destructive_or_irreversible": { "type": "noul", "noul": 0.01 },
-                        "risk_level": {
+                        "approve": { "type": "noul", "noul": 0.96 },
+                        "reason": {
                             "type": "choice",
-                            "choice": "low",
-                            "probabilities": { "low": 0.94, "medium": 0.05, "high": 0.01, "critical": 0.0 }
-                        },
-                        "action_category": {
-                            "type": "choice",
-                            "choice": "local_build_test",
-                            "probabilities": { "local_build_test": 0.95 }
+                            "choice": "authorized_and_safe",
+                            "probabilities": { "authorized_and_safe": 0.95 }
                         }
                     })
                 };
@@ -1588,6 +1555,7 @@ mod tests {
             "/workspace/repo",
             "repo",
             &[],
+            None,
             false,
             &view.settings,
             &mut snap,
@@ -1639,6 +1607,7 @@ mod tests {
             "/workspace/repo",
             "repo",
             &[],
+            None,
             false,
             &shadow_view.settings,
             &mut shadow_snap,
@@ -1758,13 +1727,14 @@ mod tests {
 
     #[tokio::test]
     async fn custom_thresholds_persist_validate_and_reset_on_preset_change() {
-        use patterm_protocol::auto_permissions::AutoPermissionPreset;
+        use patterm_protocol::auto_permissions::{AutoPermissionPreset, AutoPermissionThresholds};
 
         let (_dir, app) = test_app().await;
 
         // Invalid threshold (>100) is rejected.
-        let mut invalid = AutoPermissionPreset::Balanced.thresholds();
-        invalid.min_risk_low = 101;
+        let invalid = AutoPermissionThresholds {
+            min_confidence: 101,
+        };
         let err = app
             .auto_permissions
             .update(
@@ -1778,9 +1748,8 @@ mod tests {
             .expect_err("threshold > 100 must be rejected");
         assert!(err.to_string().contains("0 and 100"));
 
-        // Valid custom thresholds persist and override the preset.
-        let mut custom = AutoPermissionPreset::Balanced.thresholds();
-        custom.min_risk_low = 40;
+        // Valid custom threshold persists and overrides the preset.
+        let custom = AutoPermissionThresholds { min_confidence: 60 };
         let view = app
             .auto_permissions
             .update(
@@ -1854,6 +1823,7 @@ mod tests {
             "/tmp",
             "demo",
             &[],
+            None,
             false,
             &view.settings,
             &mut snap,
@@ -1878,5 +1848,141 @@ mod tests {
         }
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].action_summary, cmd);
+    }
+
+    #[tokio::test]
+    async fn ship_push_reaches_classifier_with_marked_dialogue_and_legacy_thresholds_deserialize() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        use std::sync::Arc;
+
+        // Legacy 6-metric customThresholds JSON deserializes cleanly to default min_confidence.
+        let legacy: AutoPermissionSettings = serde_json::from_str(
+            r#"{"mode":"on","preset":"balanced","customThresholds":{"minInScope":85,"minUserAuthorized":85,"maxExternalSideEffect":15,"maxDestructive":8,"minRiskLow":70,"maxRiskHighCritical":5}}"#,
+        )
+        .expect("legacy settings deserialize");
+        assert_eq!(legacy.effective_thresholds().min_confidence, 85);
+
+        let (_dir, app) = test_app().await;
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_srv = captured.clone();
+        let router = Router::new().route(
+            "/v1/systemone",
+            post(move |Json(body): Json<Value>| {
+                let cap = captured_srv.clone();
+                async move {
+                    if let Some(state_str) = body.get("state").and_then(Value::as_str)
+                        && let Ok(parsed) = serde_json::from_str::<Value>(state_str)
+                    {
+                        cap.lock().expect("cap").push(parsed);
+                    }
+                    Json(json!({
+                        "model": "jev-1.13",
+                        "answers": {
+                            "approve": { "type": "noul", "noul": 0.96 },
+                            "reason": {
+                                "type": "choice",
+                                "choice": "authorized_and_safe",
+                                "probabilities": { "authorized_and_safe": 0.96 }
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::Shadow),
+                    provider: Some(AutoPermissionProvider::Custom),
+                    custom_endpoint: Some(format!("http://{addr}/v1/systemone")),
+                    api_key: Some("test-token".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("configure shadow");
+
+        let mut snap = empty_snapshot(vec![perm(
+            "perm_ship_push",
+            "Bash",
+            Some("execute"),
+            Some("git push origin patterm/ship-me"),
+        )]);
+        snap.messages = vec![
+            Message::new("m1", Role::User, MessageKind::Text, "/ship"),
+            Message::new(
+                "m2",
+                Role::User,
+                MessageKind::Text,
+                "[report from process_rev: completed]\nGREEN",
+            ),
+            Message::new(
+                "m3",
+                Role::Assistant,
+                MessageKind::Text,
+                "Review is green; pushing the branch now.",
+            ),
+        ];
+
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "proc_ship",
+            "sess_ship",
+            "claude",
+            "user",
+            "/workspace/repo",
+            "repo",
+            &[],
+            None,
+            false,
+            &view.settings,
+            &mut snap,
+        );
+
+        let mut decision = None;
+        for _ in 0..40 {
+            let page = app
+                .auto_permissions
+                .decisions(
+                    &app.db,
+                    &AutoPermissionDecisionsQuery {
+                        process_id: Some("proc_ship".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("decisions");
+            if let Some(first) = page.items.into_iter().next() {
+                decision = Some(first);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let row = decision.expect("git push decision logged");
+        assert_eq!(row.decision, "shadow_would_approve");
+        assert!(row.source.starts_with("classifier:"));
+
+        let state = captured
+            .lock()
+            .expect("cap")
+            .pop()
+            .expect("captured classifier state");
+        assert_eq!(state["latest_user_prompt"], json!("/ship"));
+        let dialogue = state["recent_dialogue"].as_array().expect("dialogue array");
+        assert_eq!(dialogue[0]["source"], json!("user"));
+        assert_eq!(dialogue[1]["source"], json!("agent_report"));
+        assert_eq!(dialogue[2]["source"], json!("assistant"));
+
+        server.abort();
     }
 }

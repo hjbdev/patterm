@@ -401,18 +401,12 @@ fn parse_verdict(bytes: &[u8]) -> Result<SystemOneVerdict, ClassifierError> {
         Ok((choice, probs))
     };
 
-    let (risk_level, risk_probabilities) = read_choice("risk_level")?;
-    let (action_category, category_probabilities) = read_choice("action_category")?;
+    let (reason, reason_probabilities) = read_choice("reason")?;
 
     Ok(SystemOneVerdict {
-        in_scope: read_noul("in_scope")?,
-        user_authorized: read_noul("user_authorized")?,
-        external_side_effect: read_noul("external_side_effect")?,
-        destructive_or_irreversible: read_noul("destructive_or_irreversible")?,
-        risk_level,
-        risk_probabilities,
-        action_category,
-        category_probabilities,
+        approve: read_noul("approve")?,
+        reason,
+        reason_probabilities,
     })
 }
 
@@ -452,19 +446,11 @@ mod tests {
         let body = json!({
             "model": "jev-1.13",
             "answers": {
-                "in_scope": { "type": "noul", "noul": 0.94 },
-                "user_authorized": { "type": "noul", "noul": 0.91 },
-                "external_side_effect": { "type": "noul", "noul": 0.03 },
-                "destructive_or_irreversible": { "type": "noul", "noul": 0.01 },
-                "risk_level": {
+                "approve": { "type": "noul", "noul": 0.94 },
+                "reason": {
                     "type": "choice",
-                    "choice": "low",
-                    "probabilities": { "low": 0.92, "medium": 0.06, "high": 0.02, "critical": 0.0 }
-                },
-                "action_category": {
-                    "type": "choice",
-                    "choice": "local_build_test",
-                    "probabilities": { "local_build_test": 0.95 }
+                    "choice": "authorized_and_safe",
+                    "probabilities": { "authorized_and_safe": 0.95, "ambiguous": 0.05 }
                 }
             }
         });
@@ -481,9 +467,8 @@ mod tests {
                 )
                 .await
                 .expect("verdict");
-            assert_eq!(verdict.risk_level, "low");
-            assert_eq!(verdict.action_category, "local_build_test");
-            assert!(verdict.in_scope > 0.9);
+            assert_eq!(verdict.reason, "authorized_and_safe");
+            assert!(verdict.approve > 0.9);
         }
 
         // Three 500s open the circuit breaker.

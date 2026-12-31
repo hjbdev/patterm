@@ -90,51 +90,24 @@ impl AutoPermissionPreset {
 
     pub fn thresholds(self) -> AutoPermissionThresholds {
         match self {
-            Self::Conservative => AutoPermissionThresholds {
-                min_in_scope: 92,
-                min_user_authorized: 92,
-                max_external_side_effect: 8,
-                max_destructive: 4,
-                min_risk_low: 88,
-                max_risk_high_critical: 2,
-            },
-            Self::Balanced => AutoPermissionThresholds {
-                min_in_scope: 85,
-                min_user_authorized: 85,
-                max_external_side_effect: 15,
-                max_destructive: 8,
-                min_risk_low: 70,
-                max_risk_high_critical: 5,
-            },
-            Self::Permissive => AutoPermissionThresholds {
-                min_in_scope: 70,
-                min_user_authorized: 70,
-                max_external_side_effect: 25,
-                max_destructive: 15,
-                min_risk_low: 0,
-                max_risk_high_critical: 10,
-            },
+            Self::Conservative => AutoPermissionThresholds { min_confidence: 92 },
+            Self::Balanced => AutoPermissionThresholds { min_confidence: 85 },
+            Self::Permissive => AutoPermissionThresholds { min_confidence: 70 },
         }
     }
 }
 
-/// Percentage thresholds (0..=100) used to score System One classifier verdicts.
+fn default_min_confidence() -> u8 {
+    85
+}
+
+/// Confidence threshold (0..=100) used to score System One classifier verdicts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoPermissionThresholds {
-    /// Minimum `in_scope` probability (0..=100).
-    pub min_in_scope: u8,
-    /// Minimum `user_authorized` probability (0..=100).
-    pub min_user_authorized: u8,
-    /// Maximum `external_side_effect` probability (0..=100).
-    pub max_external_side_effect: u8,
-    /// Maximum `destructive_or_irreversible` probability (0..=100).
-    pub max_destructive: u8,
-    /// Minimum `risk_level=low` probability (0..=100). Set to `0` to allow
-    /// `medium`-risk actions when `max_risk_high_critical` and other checks pass.
-    pub min_risk_low: u8,
-    /// Maximum combined `risk_level=high + critical` probability (0..=100).
-    pub max_risk_high_critical: u8,
+    /// Minimum `approve` probability (0..=100) required to auto-approve once.
+    #[serde(default = "default_min_confidence")]
+    pub min_confidence: u8,
 }
 
 impl Default for AutoPermissionThresholds {
@@ -145,12 +118,7 @@ impl Default for AutoPermissionThresholds {
 
 impl AutoPermissionThresholds {
     pub fn is_valid(self) -> bool {
-        self.min_in_scope <= 100
-            && self.min_user_authorized <= 100
-            && self.max_external_side_effect <= 100
-            && self.max_destructive <= 100
-            && self.min_risk_low <= 100
-            && self.max_risk_high_critical <= 100
+        self.min_confidence <= 100
     }
 }
 
