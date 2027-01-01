@@ -306,7 +306,7 @@ pub(crate) fn conversation_columns(quiet: bool) -> String {
     )
 }
 
-const MESSAGE_COLUMNS: &str = "m.id, m.conversation_id, m.provider_message_id, m.parent_provider_message_id, m.turn_id,
+pub(crate) const MESSAGE_COLUMNS: &str = "m.id, m.conversation_id, m.provider_message_id, m.parent_provider_message_id, m.turn_id,
     m.seq, m.role, m.kind, history_text(m.text, m.dict_id) as text, m.tool_name, m.tool_status,
     history_text(m.tool_input_summary, m.dict_id) as tool_input_summary,
     history_text(m.tool_output_summary, m.dict_id) as tool_output_summary, m.redaction_count, m.token_count,

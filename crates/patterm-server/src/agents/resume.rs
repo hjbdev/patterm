@@ -317,7 +317,11 @@ async fn launch_prepared_inner(app: &App, prepared: Prepared) -> AppResult<Histo
 /// prompt admission takes. A prompt that starts during the new CLI's launch
 /// either finishes admission before this check, so the tab stays, or waits
 /// until the close and is refused rather than stopped mid-turn.
-async fn close_if_still_empty(app: &App, process_id: &str, since: &str) -> Option<String> {
+pub(super) async fn close_if_still_empty(
+    app: &App,
+    process_id: &str,
+    since: &str,
+) -> Option<String> {
     let chain = app.agents.send_chain(process_id);
     let _admission = chain.write().await;
     if !still_empty(&app.agents, Some(app), process_id, since).await {
@@ -350,7 +354,7 @@ async fn running(db: &Database, harness: &str, resume_id: &str) -> AppResult<Opt
 
 /// The conversation's recorded directory, else its worktree's, else the
 /// project's.
-async fn resolve_cwd(
+pub(super) async fn resolve_cwd(
     db: &Database,
     recorded_cwd: Option<&str>,
     worktree_path: Option<&str>,
@@ -383,7 +387,7 @@ async fn resolve_cwd(
 
 /// Local history may replace only an empty local tab in the same project.
 /// Keep sandbox tabs open: closing one would take the send lock again in Stop.
-async fn replaceable(
+pub(super) async fn replaceable(
     app: &App,
     process_id: &str,
     project_id: &str,

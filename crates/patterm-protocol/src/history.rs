@@ -86,6 +86,23 @@ pub struct HistoryResumed {
     pub replaced_process_id: Option<String>,
 }
 
+/// `POST /api/history/handoff`: continue an imported conversation on another
+/// harness/model with a compact handoff seed and spliced prior transcript.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryHandoff {
+    pub conversation_id: String,
+    pub project_id: String,
+    pub harness: crate::harnesses::HarnessId,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
+    #[serde(default)]
+    pub replace_process_id: Option<String>,
+}
+
 /// `GET /api/projects/{project}/media`: images from the project's
 /// conversations, newest first.
 #[derive(Clone, Debug, Default, Deserialize)]

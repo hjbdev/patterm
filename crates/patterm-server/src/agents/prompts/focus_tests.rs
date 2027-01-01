@@ -2020,6 +2020,7 @@ fn lost_launch_plan(resume_id: &str) -> crate::agents::launch::Plan {
         }),
         replacing: None,
         sandbox: None,
+        handoff: None,
     }
 }
 

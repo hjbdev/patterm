@@ -3232,6 +3232,9 @@ impl AppState {
             }
             older.cursor = conv.snapshot.history_cursor.clone();
         }
+        let auto_splice_handoff = !older.loaded
+            && older.pending.is_none()
+            && older.cursor.as_deref().is_some_and(|c| c.starts_with("handoff:"));
         older.rows.extend(slid);
         if !older.rows.is_empty() {
             let ids: HashSet<_> =
@@ -3289,8 +3292,8 @@ impl AppState {
 
         self.conversation.snapshot = Some(conv.snapshot);
         self.conversation.streamed.clear();
-        if from_saved {
-            // Swap the saved copy's rows for the server's.
+        if from_saved || auto_splice_handoff {
+            // Swap the saved copy's rows for the server's, or auto-splice a handoff predecessor.
             self.load_older_rows();
         }
         #[cfg(target_os = "android")]
@@ -3957,19 +3960,21 @@ impl ConversationUiState {
 
 /// Patterm's own commands (`agentConversation.ts` `PATTERM_COMMANDS`). They run in the
 /// client and never reach the agent.
-pub const PATTERM_COMMANDS: [(&str, &str); 3] = [
+pub const PATTERM_COMMANDS: [(&str, &str); 4] = [
     ("new", "Start a new conversation with the same agent"),
     ("resume", "Resume a previous conversation"),
     (
         "restart",
         "Restart the agent and resume this conversation, picking up MCP and settings changes",
     ),
+    ("handoff", "Hand off this conversation to another agent or model"),
 ];
 
 /// What a stopped agent offers (`IntegratedConversation.vue` `composerControls`).
-pub const ENDED_COMMANDS: [(&str, &str); 2] = [
+pub const ENDED_COMMANDS: [(&str, &str); 3] = [
     ("restart", "Resume this conversation in a new process"),
     ("resume", "Resume a saved conversation"),
+    ("handoff", "Hand off this conversation to another agent or model"),
 ];
 
 pub fn is_patterm_command(name: &str) -> bool {
@@ -4163,7 +4168,7 @@ impl AppState {
     /// run at once and clear the draft. A stopped agent takes only `/restart` and `/resume`.
     pub fn complete_slash(&mut self, name: &str) {
         if self.conversation_ended()
-            && (!self.can_restart_agent() || !matches!(name, "restart" | "resume"))
+            && (!self.can_restart_agent() || !matches!(name, "restart" | "resume" | "handoff"))
         {
             return;
         }
@@ -4264,10 +4269,10 @@ impl AppState {
             .then(|| (name.to_owned(), text.to_owned()))
     }
 
-    /// `runPattermCommand`: `/new`, `/restart` and `/resume` run in the client.
+    /// `runPattermCommand`: `/new`, `/restart`, `/resume`, and `/handoff` run in the client.
     pub fn run_patterm_command(&mut self, name: &str, text: &str) {
         if self.conversation_ended()
-            && (!self.can_restart_agent() || !matches!(name, "restart" | "resume"))
+            && (!self.can_restart_agent() || !matches!(name, "restart" | "resume" | "handoff"))
         {
             return;
         }
@@ -4275,6 +4280,7 @@ impl AppState {
             "new" => self.start_new_session(),
             "restart" => self.restart_agent(false),
             "resume" => self.open_resume(text.trim()),
+            "handoff" => self.open_handoff_active(),
             _ => {}
         }
     }
@@ -4898,7 +4904,7 @@ impl AppState {
     }
 
     /// `onLaunched`: open the agent a `/new` or a restart started.
-    fn open_launched(&mut self, session: String) {
+    pub(super) fn open_launched(&mut self, session: String) {
         if self.selected_session_id.as_deref() == Some(session.as_str()) {
             return;
         }
@@ -6847,7 +6853,7 @@ mod upload_tests {
         let session = app.selected_session_id.clone().unwrap();
         app.sessions.iter_mut().find(|s| s.id == session).unwrap().status = "exited".into();
         let names: Vec<String> = app.composer_commands().into_iter().map(|c| c.name).collect();
-        assert_eq!(names, ["restart", "resume"]);
+        assert_eq!(names, ["restart", "resume", "handoff"]);
         assert_eq!(app.slash_command("/compact"), None);
         let rows = app.messages.len();
         app.composer = TextEdit::new("hello");

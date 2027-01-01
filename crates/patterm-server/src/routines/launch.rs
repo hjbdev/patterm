@@ -64,6 +64,7 @@ pub async fn start(app: &App, launch: Launch) -> AppResult<Started> {
             prompt_from_owner: false,
             initial_attachments: Vec::new(),
             resume: None,
+            handoff: None,
         },
     )
     .await?;

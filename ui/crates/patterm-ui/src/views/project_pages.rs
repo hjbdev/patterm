@@ -1783,6 +1783,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         entry.provider.as_str()
     };
     let resume_id = entry.id.clone();
+    let handoff_id = entry.id.clone();
     let can_resume = s.history_entry_resumable(entry);
     let resume_busy = s.history_resume_busy(&entry.id);
     let resume_error = s.history_resume_error().map(str::to_owned);
@@ -1804,6 +1805,19 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
             .grow(1.0)
             .min_w(0.0)
             .truncate(),
+    );
+    title_row = title_row.child(
+        Button::new("Hand off")
+            .variant(if can_resume {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Contrast
+            })
+            .control_size(ControlSize::Regular)
+            .icon(&icons::ARROW_RIGHT)
+            .on_press(move |st: &mut AppState| st.open_handoff_history(&handoff_id))
+            .build(k)
+            .key("history-reader-handoff"),
     );
     if can_resume {
         title_row = title_row.child(

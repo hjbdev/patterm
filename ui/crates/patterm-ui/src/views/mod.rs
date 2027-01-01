@@ -12,6 +12,7 @@ pub mod feed;
 pub mod figures;
 pub mod gallery;
 pub mod get_started;
+pub mod handoff;
 pub mod host_edit;
 pub mod host_picker;
 pub mod launch;
@@ -218,6 +219,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     routines::mount_dialogs(s, kit, mobile, &mut layer);
     secrets::mount_dialog(s, kit, mobile, &mut layer);
     context_sidebar::mount_link_edit(s, kit, mobile, &mut layer);
+    handoff::mount(s, kit, w, mobile, &mut layer);
     palette::mount(s, kit, h, mobile, &mut layer);
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {

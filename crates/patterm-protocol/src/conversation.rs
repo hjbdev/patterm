@@ -40,6 +40,28 @@ pub enum NoticeLevel {
     Error,
 }
 
+/// Metadata describing a cross-harness handoff boundary spliced into a transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffInfo {
+    pub from_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_model: Option<String>,
+    pub to_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session_id: Option<String>,
+    pub turns_seeded: u32,
+    pub total_source_messages: u32,
+    pub recap_included: bool,
+    pub handed_off_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_preview: Option<String>,
+}
+
 /// One transcript row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,6 +92,10 @@ pub struct Message {
     pub created_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
+    /// Present on synthetic handoff divider rows placed between spliced
+    /// predecessor messages and the new session's live turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffInfo>,
 }
 
 impl Message {
@@ -92,6 +118,7 @@ impl Message {
             parent_id: None,
             created_at: None,
             completed_at: None,
+            handoff: None,
         }
     }
 
@@ -110,6 +137,15 @@ impl Message {
             level: Some(level),
             ..Self::new(id, Role::Assistant, MessageKind::Notice, text)
         }
+    }
+
+    /// A handoff boundary divider separating spliced prior turns from the new session.
+    pub fn handoff_divider(id: impl Into<String>, info: HandoffInfo) -> Self {
+        let mut msg = Self::notice(id, NoticeLevel::Info, String::new());
+        msg.title = Some("Handoff".to_owned());
+        msg.created_at = Some(info.handed_off_at.clone());
+        msg.handoff = Some(info);
+        msg
     }
 }
 

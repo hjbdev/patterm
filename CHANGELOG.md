@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Cross-harness conversation handoffs (`patterm:agent:handoff` and `POST /api/history/handoff`): move a live or historical conversation onto another harness/model with a compact deterministic context seed, cross-harness session context inheritance, transcript splicing above an expandable Handoff Divider, and a new Handoff modal (desktop) / bottom drawer (mobile) reachable via `/handoff`, the sidebar menu, the command palette, the mobile actions sheet, and the History view.
+- Replaced `search_conversation_history` with `rg`-style `history_grep` (literal/regex matching, `-B`/`-A`/`-C` context windows, role/kind/tool filters, and handoff-chain traversal), `history_outline` (turn-by-turn TOC), and range/tail filtering on `history_get`.
+
 ### Changed
 
 - Simplified Patterm Auto mode so System One judges actions directly against conversation intent and safety using a single `approve` confidence threshold (replacing command/category hard-blocks and the six-metric threshold matrix on normal sessions), while keeping plans, automations, secret-bearing payloads, and untrusted external MCP context locked down.

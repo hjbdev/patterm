@@ -584,6 +584,45 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.context.sidebar_open = false;
         s.ensure_context_loaded();
     }),
+    ("handoff-modal", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+        s.open_handoff_active();
+    }),
+    ("handoff-divider", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+        let info = patterm_protocol::conversation::HandoffInfo {
+            from_provider: "claude".into(),
+            from_model: Some("claude-opus-4-6".into()),
+            to_provider: "codex".into(),
+            to_model: Some("gpt-5.4".into()),
+            from_conversation_id: Some("conv_demo_01".into()),
+            from_session_id: Some("sess_demo_01".into()),
+            turns_seeded: 5,
+            total_source_messages: 42,
+            recap_included: true,
+            handed_off_at: "2026-12-31T19:45:00Z".into(),
+            seed_preview: Some(
+                "[Conversation handoff — continued from Claude Code (claude-opus-4-6) to Codex (gpt-5.4).]\n\nEarlier transcript ID: conv_demo_01\nUse `history_outline`, `history_grep`, and `history_get` whenever you need earlier turns."
+                    .into(),
+            ),
+        };
+        let divider = crate::state::chat_row::from_message(
+            patterm_protocol::conversation::Message::handoff_divider("handoff_divider:demo", info),
+            false,
+        );
+        let idx = s.messages.len().min(2);
+        s.messages.insert(idx, divider);
+    }),
 ];
 
 /// Two secrets for the open agent, one still wanted, as the server lists them.
@@ -678,6 +717,10 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.shell.confirm.is_some() {
             s.cancel_confirm();
+            return true;
+        }
+        if s.handoff.open {
+            s.close_handoff_modal();
             return true;
         }
         if s.shell.new_agent_open {

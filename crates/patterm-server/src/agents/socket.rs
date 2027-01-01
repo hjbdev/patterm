@@ -10,9 +10,9 @@
 use axum::http::StatusCode;
 use patterm_protocol::agents::{
     AgentCloseAnswer, AgentCommand, AgentConfigure, AgentConversation, AgentFormReply, AgentGoal,
-    AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentRestart,
-    AgentSend, AgentSent, AgentSubscribe, AgentSubscribed, AgentTask, FormChoice, GoalChoice,
-    PermissionChoice, QueueAction,
+    AgentHandoff, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest,
+    AgentRestart, AgentSend, AgentSent, AgentSubscribe, AgentSubscribed, AgentTask, FormChoice,
+    GoalChoice, PermissionChoice, QueueAction,
 };
 use patterm_protocol::harness_host::{Command, FormAction, GoalAction, PermissionReply};
 use serde_json::{Value, json};
@@ -245,6 +245,14 @@ pub fn register(operations: &mut Operations) {
                     request.force,
                 )
                 .await
+        },
+    );
+    operations.add(
+        "patterm:agent:handoff",
+        Lane::Ordered,
+        Access::Controller,
+        async |caller: Caller, request: AgentHandoff| {
+            super::handoff::handoff_live(&caller.app, request).await
         },
     );
     operations.add(

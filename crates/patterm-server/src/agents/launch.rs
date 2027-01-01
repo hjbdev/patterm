@@ -68,6 +68,21 @@ pub struct Plan {
     pub replacing: Option<Replacing>,
     /// Remote Sprites sandbox attachment, when `placement == 'sandbox'`.
     pub sandbox: Option<SandboxAttach>,
+    /// Cross-harness handoff metadata and compact seed context.
+    pub handoff: Option<HandoffPlan>,
+}
+
+/// Cross-harness handoff context recorded on the new session and appended to
+/// its launch instructions.
+#[derive(Clone, Debug)]
+pub struct HandoffPlan {
+    pub from_session_id: Option<String>,
+    pub from_conversation_id: Option<String>,
+    pub meta: patterm_protocol::conversation::HandoffInfo,
+    /// Compact deterministic handoff seed appended to the agent's launch context.
+    pub seed_context: String,
+    /// Preserves sidebar activity ordering when replacing a live agent.
+    pub activity_at: Option<String>,
 }
 
 /// A conversation to continue.
@@ -132,7 +147,7 @@ async fn context_of(app: &App, plan: &Plan, figures: bool) -> AppResult<(String,
     } else {
         None
     };
-    let text = if role == "routine" {
+    let mut text = if role == "routine" {
         context::routine(namespaces.as_deref())
     } else {
         context::project(
@@ -142,7 +157,37 @@ async fn context_of(app: &App, plan: &Plan, figures: bool) -> AppResult<(String,
             role == "child",
         )
     };
+    if let Some(handoff) = &plan.handoff
+        && !handoff.seed_context.trim().is_empty()
+    {
+        text = append_handoff_seed(&text, &handoff.seed_context);
+    }
     Ok((text, None))
+}
+
+/// The most a launch context holds as JSON (safe inside OpenCode's 8 KiB cap).
+const HANDOFF_CONTEXT_BYTES: usize = 7900;
+
+/// Appends a handoff seed to base project context while staying inside
+/// `HANDOFF_CONTEXT_BYTES` (JSON-encoded).
+fn append_handoff_seed(base: &str, seed: &str) -> String {
+    let json_len = |value: &str| serde_json::to_string(value).map_or(usize::MAX, |json| json.len());
+    let joined = format!("{base}\n\n{seed}");
+    if json_len(&joined) <= HANDOFF_CONTEXT_BYTES {
+        return joined;
+    }
+    let mut chars: Vec<char> = seed.chars().collect();
+    while chars.len() > 64 {
+        let cut = chars.len().div_ceil(8).max(32);
+        chars.truncate(chars.len().saturating_sub(cut));
+        let mut clipped: String = chars.iter().collect();
+        clipped.push('…');
+        let candidate = format!("{base}\n\n{clipped}");
+        if json_len(&candidate) <= HANDOFF_CONTEXT_BYTES {
+            return candidate;
+        }
+    }
+    base.to_owned()
 }
 
 /// Registers a sandboxed session (`placement = 'sandbox'`, `sandbox_id`) and
@@ -702,6 +747,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
             process_id: row.process_id,
         }),
         sandbox: None,
+        handoff: None,
     };
     let saved = row
         .saved
@@ -1232,15 +1278,21 @@ async fn register_with_placement(
         .resume
         .as_ref()
         .and_then(|r| r.restart_activity_at.as_ref())
+        .or_else(|| plan.handoff.as_ref().and_then(|h| h.activity_at.as_ref()))
     {
         runtime.insert("restartActivityAt".into(), json!(at));
     }
+    let handoff_meta = plan
+        .handoff
+        .as_ref()
+        .and_then(|h| serde_json::to_string(&h.meta).ok());
     sqlx::query(
         "insert into sessions (id, project_id, process_id, mcp_identity, harness, interface_mode,
            session_role, resume_status, resume_id, started_at, cwd, worktree_id, last_title,
            display_name, model, reasoning, service_tier, created_by_actor, bot_id,
-           resumed_from_session_id, placement, sandbox_id, runtime_state)
-         values (?, ?, ?, ?, ?, 'integrated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           resumed_from_session_id, handoff_from_session_id, handoff_from_conversation_id,
+           handoff_meta, placement, sandbox_id, runtime_state)
+         values (?, ?, ?, ?, ?, 'integrated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(&plan.project_id)
@@ -1265,6 +1317,17 @@ async fn register_with_placement(
             .as_ref()
             .and_then(|resume| resume.source_session_id.as_deref()),
     )
+    .bind(
+        plan.handoff
+            .as_ref()
+            .and_then(|h| h.from_session_id.as_deref()),
+    )
+    .bind(
+        plan.handoff
+            .as_ref()
+            .and_then(|h| h.from_conversation_id.as_deref()),
+    )
+    .bind(handoff_meta.as_deref())
     .bind(placement)
     .bind(sandbox_id)
     .bind((!runtime.is_empty()).then(|| serde_json::Value::Object(runtime).to_string()))
@@ -1281,7 +1344,16 @@ async fn register_with_placement(
             )
             .await?
         }
-        None => None,
+        None => match plan
+            .handoff
+            .as_ref()
+            .and_then(|h| h.from_session_id.as_deref())
+        {
+            Some(from_session_id) => {
+                handoff_predecessor(&mut tx, &session_id, &plan.project_id, from_session_id).await?
+            }
+            None => None,
+        },
     };
     if plan.replacing.is_none() {
         TimelineEvent {
@@ -1391,6 +1463,54 @@ async fn predecessor(
         .await?;
     // A resumed conversation keeps its generated title and last recap until
     // the next one replaces them.
+    sqlx::query(
+        "update sessions set auto_title = (select auto_title from sessions where id = ?)
+         where id = ? and auto_title is null",
+    )
+    .bind(&predecessor)
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "update processes set (auto_summary, auto_status, auto_summary_at,
+             auto_summary_provider, auto_summary_model, auto_summary_coverage) =
+           (select p.auto_summary, p.auto_status, p.auto_summary_at,
+              p.auto_summary_provider, p.auto_summary_model, p.auto_summary_coverage
+            from processes p join sessions s on s.process_id = p.id where s.id = ?)
+         where id = (select process_id from sessions where id = ?) and auto_summary is null
+           and exists (select 1 from processes p join sessions s on s.process_id = p.id
+             where s.id = ? and p.auto_summary is not null)",
+    )
+    .bind(&predecessor)
+    .bind(session_id)
+    .bind(&predecessor)
+    .execute(tx)
+    .await?;
+    Ok(Some(predecessor))
+}
+
+/// Cross-harness predecessor lookup for a conversation handoff. Copies
+/// `auto_title` and `auto_summary` from the source session so the new agent
+/// keeps its title/recap until it generates new ones, and returns the
+/// predecessor ID for `inherit` to transfer worktrees, todos, scratchpads,
+/// links and secrets once the launch succeeds.
+async fn handoff_predecessor(
+    tx: &mut SqliteConnection,
+    session_id: &str,
+    project_id: &str,
+    from_session_id: &str,
+) -> AppResult<Option<String>> {
+    let predecessor: Option<String> = sqlx::query_scalar(
+        "select id from sessions where id = ? and project_id = ? and id != ? limit 1",
+    )
+    .bind(from_session_id)
+    .bind(project_id)
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(predecessor) = predecessor else {
+        return Ok(None);
+    };
     sqlx::query(
         "update sessions set auto_title = (select auto_title from sessions where id = ?)
          where id = ? and auto_title is null",

@@ -245,7 +245,7 @@ fn render(handoff: &Handoff) -> Option<String> {
     ];
     if let Some(conversation_id) = &handoff.conversation_id {
         sections.push(format!(
-            "Earlier transcript ID: {conversation_id} (use history_get or search_conversation_history if you need older details)."
+            "Earlier transcript ID: {conversation_id} (use history_outline, history_grep, or history_get if you need older details)."
         ));
     }
     if !handoff.helpers.is_empty() {

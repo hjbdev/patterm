@@ -47,6 +47,7 @@ pub fn from_message(mut m: Message, streaming: bool) -> ChatRow {
         parent_id: m.parent_id.filter(|p| !p.is_empty()),
         sender,
         attachments,
+        handoff: m.handoff,
         ..ChatRow::default()
     };
 

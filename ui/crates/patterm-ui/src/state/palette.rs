@@ -260,6 +260,8 @@ pub enum PaletteAction {
     LoadMoreConversations,
     /// Resume the open agent's conversation in a new process.
     RestartAgent,
+    /// Open the conversation handoff modal for the active agent.
+    HandoffAgent,
     /// Drill into a row's further actions (`Command.actions`).
     OpenActions {
         command: String,
@@ -2042,6 +2044,15 @@ impl AppState {
                         ));
                     }
                     rows.push(restart);
+                    let mut handoff = row(
+                        format!("integrated:handoff:{}", sess.process_id),
+                        "Hand off agent",
+                        PaletteSection::Current,
+                        PaletteGlyph::Restart,
+                        PaletteAction::HandoffAgent,
+                    );
+                    handoff.hint = Some("Move this conversation to another agent or model".into());
+                    rows.push(handoff);
                 }
                 if let Some(wt) = self
                     .worktrees
@@ -3431,6 +3442,7 @@ impl AppState {
             PaletteAction::LaunchAgent => self.palette_launch_agent(&text),
             PaletteAction::ResumeConversation(_) => {}
             PaletteAction::RestartAgent => self.restart_agent(row.confirmation.is_some()),
+            PaletteAction::HandoffAgent => self.open_handoff_active(),
             PaletteAction::SubmitEntry => self.palette_submit_entry(entry.as_ref(), &text, false),
             PaletteAction::SubmitEntryRestart => {
                 self.palette_submit_entry(entry.as_ref(), &text, true);

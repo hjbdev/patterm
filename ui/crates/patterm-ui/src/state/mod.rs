@@ -14,6 +14,7 @@ pub mod drawer_height;
 pub mod feed;
 pub mod figures;
 pub mod gallery;
+pub mod handoff;
 pub mod harness_names;
 pub mod history_source;
 pub mod host_edit;
@@ -211,6 +212,7 @@ pub struct AppState {
     desktop_prefetch: usize,
     pub startup: PhoneStartup,
     pub link_menu: Option<String>,
+    pub handoff: handoff::HandoffModalState,
     /// Safe-area bottom plus keyboard inset for mobile bottom sheets (set by `views::view`).
     pub sheet_bottom: std::cell::Cell<f32>,
     /// Bumped by every composer, project, thread or tab change so a picker opened for an older
@@ -451,6 +453,7 @@ impl AppState {
         Self {
             startup: PhoneStartup::default(),
             link_menu: None,
+            handoff: handoff::HandoffModalState::default(),
             sheet_bottom: Default::default(),
             attachment_picker_epoch: 0,
             attach_menu_open: false,
@@ -786,6 +789,7 @@ impl AppState {
             workspace_run: None,
             startup: PhoneStartup::default(),
             link_menu: None,
+            handoff: handoff::HandoffModalState::default(),
             sheet_bottom: Default::default(),
             attachment_picker_epoch: 0,
             attach_menu_open: false,
@@ -1038,6 +1042,8 @@ impl AppState {
         changed |= self.settings_bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);
         changed |= self.routines_poll(now, tx);
+        changed |= self.handoff_poll(now, tx);
+        changed |= self.handoff_poll(now, tx);
         if let Some(delay) = self.pending_reconnect_after_s.take() {
             let deadline = now + delay;
             self.pending_reconnect_at = Some(deadline);
@@ -1928,6 +1934,10 @@ impl AppState {
                 result,
                 error,
             } => {
+                if id.starts_with("handoff:") {
+                    self.on_handoff_reply(&id, ok, result, error);
+                    return;
+                }
                 if id.starts_with("usage_telemetry:") {
                     self.usage_telemetry_on_reply(&id, ok, result, error);
                     return;
@@ -2453,6 +2463,7 @@ impl AppState {
     /// guaranteeing zero demo composer text, transcripts, notifications, bots, or context leak.
     fn clear_demo_state_for_live(&mut self) {
         self.live_hydrated = true;
+        self.handoff.reset();
         self.clear_pending_closes();
         self.hosts_requested = false;
         self.hosts_changed = false;

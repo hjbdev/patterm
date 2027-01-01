@@ -728,6 +728,7 @@ async fn provision_task(
         resume: None,
         replacing: None,
         sandbox: Some(attach),
+        handoff: None,
     };
     let launched = launch::Launched {
         session_id: session_id.clone(),
@@ -1419,6 +1420,7 @@ async fn resume_row(app: &App, row: SandboxRow, force: bool) -> AppResult<Sandbo
                 }),
                 replacing: None,
                 sandbox: Some(attach),
+                handoff: None,
             },
         )
         .await

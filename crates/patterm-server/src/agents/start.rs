@@ -5,7 +5,7 @@
 use axum::http::StatusCode;
 use patterm_protocol::harnesses::{AgentCapabilities, HarnessId};
 
-use super::launch::{self, Launched, Plan, Resume};
+use super::launch::{self, HandoffPlan, Launched, Plan, Resume};
 use super::prompts::Resolved;
 use crate::app::App;
 use crate::database::Database;
@@ -35,6 +35,7 @@ pub struct Request {
     /// Uploads sent with the first prompt.
     pub initial_attachments: Vec<patterm_protocol::agents::AgentAttachment>,
     pub resume: Option<Resume>,
+    pub handoff: Option<HandoffPlan>,
 }
 
 /// Launches the agent and sends its first prompt. Closing a parent can drop
@@ -103,6 +104,7 @@ async fn start_agent(app: &App, request: Request) -> AppResult<Launched> {
             resume: request.resume.clone(),
             replacing: None,
             sandbox: None,
+            handoff: request.handoff.clone(),
         },
     )
     .await?;
@@ -170,7 +172,11 @@ async fn selection(db: &Database, request: &Request) -> AppResult<LaunchSelectio
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
     };
-    if (request.resume.is_some() || request.bot_id.is_some()) && given(&request.preset).is_none() {
+    if (request.resume.is_some()
+        || request.bot_id.is_some()
+        || (request.handoff.is_some() && given(&request.model).is_some()))
+        && given(&request.preset).is_none()
+    {
         let harness = request
             .harness
             .ok_or_else(|| AppError::refused("harness or preset is required"))?;

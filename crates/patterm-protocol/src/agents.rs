@@ -316,6 +316,36 @@ pub struct AgentRestarted {
     pub replaced_process_id: String,
 }
 
+/// `patterm:agent:handoff`: hand off a top-level Integrated agent to another
+/// harness/model with a compact context seed and full history search access.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentHandoff {
+    pub process_id: String,
+    pub project_id: String,
+    pub harness: crate::harnesses::HarnessId,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub keep_original: bool,
+}
+
+/// The new agent started by a live or historical handoff.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentHandedOff {
+    pub session_id: String,
+    pub process_id: String,
+    pub harness: String,
+    pub name: String,
+    #[serde(default)]
+    pub replaced_process_id: Option<String>,
+}
+
 /// `patterm:agents:restart-all`: every idle top-level agent restarted.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AgentsRestarted {

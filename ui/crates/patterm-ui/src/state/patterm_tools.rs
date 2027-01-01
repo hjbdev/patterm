@@ -26,6 +26,8 @@ const TITLES: &[(&str, &str)] = &[
     ("harness_models", "List Models"),
     ("harness_presets", "List Presets"),
     ("help", "Look Up Tools"),
+    ("history_grep", "Search History"),
+    ("history_outline", "Outline History"),
     ("host_read", "Read Host"),
     ("html_preview", "Preview Figure"),
     ("html_render", "Render Figure"),
