@@ -27,7 +27,7 @@ pub fn register(registry: &mut Registry) {
             "Children join the caller's project, and their worktree must belong to it. Only the assistant, bots and workspace routines pass project_id.",
             "A user message token [patterm_preset:<name>], [patterm_preset:<harness>/<name>] or [patterm_harness:<agent>] asks you to spawn with that preset or agent.",
             "service_tier (Codex only) overrides the preset speed, such as priority for Fast or default for Standard.",
-            "A conversation_id comes from search_conversation_history; its provider, worktree, cwd and model are kept.",
+            "A conversation_id comes from history_grep or history_list; its provider, worktree, cwd and model are kept.",
             "Pass detached: true only when the user asked for it. A detached agent is a top-level tab that outlives you, cannot report to you, and cannot be waited for with report timers.",
         ])
         .handle(spawn);
@@ -311,6 +311,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             prompt_from_owner: false,
             initial_attachments: Vec::new(),
             resume: None,
+            handoff: None,
         },
     )
     .await?;

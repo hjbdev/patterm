@@ -488,6 +488,9 @@ fn groupable(m: &ChatRow, has_children: bool, linked: bool) -> bool {
 /// Empty or redacted assistant blocks and quiet memory checks are not shown, nor what other
 /// agents sent unless `agent_messages` is on. A timer that came with it still shows.
 fn hidden(m: &ChatRow, agent_messages: bool) -> bool {
+    if m.handoff.is_some() {
+        return false;
+    }
     match m.kind {
         MessageKind::Tool => m.is_quiet_memory,
         _ if m.role == Role::User => {
@@ -714,6 +717,9 @@ fn spans_breakout(m: &ChatRow) -> bool {
 
 fn render_top_row(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
     let m = node.item.row;
+    if let Some(info) = &m.handoff {
+        return render_handoff_divider(m, info, ctx);
+    }
     match m.kind {
         MessageKind::Tool if m.is_notify_user => render_notify_card(m, ctx),
         MessageKind::Tool => render_tool_row(m, &node.children, true, ctx),
@@ -2663,6 +2669,148 @@ fn render_notify_card(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         .arrives_whole()
         .child(heading)
         .child(card)
+}
+
+// ── Handoff divider ────────────────────────────────────────────────────────
+
+fn handoff_provider_name(provider: &str) -> &'static str {
+    match provider {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "agy" => "Agy",
+        "opencode" => "OpenCode",
+        _ => "Agent",
+    }
+}
+
+fn render_handoff_divider(
+    m: &ChatRow,
+    info: &patterm_protocol::conversation::HandoffInfo,
+    ctx: &Ctx<'_>,
+) -> El {
+    let c = ds::c();
+    let p = ctx.hooks.key_prefix;
+    let toggle_key = format!("handoff:{}", m.id);
+    let row_key = format!("{p}row-{}", m.id);
+    let open = ctx.expanded.contains(&toggle_key);
+
+    let summary = if info.turns_seeded > 0 {
+        format!(
+            "Handed off · {} {} + history",
+            info.turns_seeded,
+            if info.turns_seeded == 1 {
+                "turn"
+            } else {
+                "turns"
+            }
+        )
+    } else {
+        "Handed off · history linked".to_owned()
+    };
+
+    let pill = toggle_press(
+        row()
+            .key(format!("{row_key}-pill"))
+            .role("button")
+            .label(format!(
+                "{} to {}: {summary}",
+                handoff_provider_name(&info.from_provider),
+                handoff_provider_name(&info.to_provider)
+            ))
+            .focusable(true)
+            .px(11.0)
+            .py(5.0)
+            .gap(6.0)
+            .radius(r::FULL)
+            .center_y()
+            .fill(c.popover)
+            .border(1.0, if open { c.border_strong } else { c.border })
+            .hover_fill(c.row_hover)
+            .child(icon(icons::harness_icon(&info.from_provider), 12.0).color(c.text_muted))
+            .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(c.text_muted.alpha(0.75)))
+            .child(icon(icons::harness_icon(&info.to_provider), 12.0).color(c.primary))
+            .child(
+                text(summary)
+                    .font(TextStyle::new(11.5, 500.0).lh(15.0))
+                    .color(c.text_muted)
+                    .single_line(),
+            )
+            .child(
+                icon(
+                    if open {
+                        &icons::CHEVRON_UP
+                    } else {
+                        &icons::CHEVRON_DOWN
+                    },
+                    11.0,
+                )
+                .color(c.text_muted.alpha(0.75)),
+            ),
+        ctx,
+        toggle_key,
+        row_key.clone(),
+    );
+
+    let line = row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(el().grow(1.0).h(1.0).fill(c.border))
+        .child(pill)
+        .child(el().grow(1.0).h(1.0).fill(c.border));
+
+    let mut out = col()
+        .key(row_key)
+        .w_full()
+        .min_w(0.0)
+        .py(8.0)
+        .gap(8.0)
+        .arrives_whole()
+        .child(line);
+
+    if open {
+        let from_desc = match &info.from_model {
+            Some(model) if !model.is_empty() => {
+                format!("{} ({model})", handoff_provider_name(&info.from_provider))
+            }
+            _ => handoff_provider_name(&info.from_provider).to_owned(),
+        };
+        let to_desc = match &info.to_model {
+            Some(model) if !model.is_empty() => {
+                format!("{} ({model})", handoff_provider_name(&info.to_provider))
+            }
+            _ => handoff_provider_name(&info.to_provider).to_owned(),
+        };
+        let mut meta_parts = vec![format!("{from_desc} → {to_desc}")];
+        if info.total_source_messages > 0 {
+            meta_parts.push(format!("{} prior messages", info.total_source_messages));
+        }
+        if info.recap_included {
+            meta_parts.push("Recap included".to_owned());
+        }
+        let mut card = col()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(r::LG)
+            .fill(c.tool_block_bg)
+            .border(1.0, c.border)
+            .child(text(meta_parts.join(" · ")).font(xs()).color(c.text_muted).wrap());
+        if let Some(preview) = info.seed_preview.as_deref().filter(|s| !s.is_empty()) {
+            card = card.child(
+                text(preview.to_owned())
+                    .font(tool_mono())
+                    .color(c.text_soft)
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        }
+        out = out.child(card);
+    }
+
+    out
 }
 
 // ── Notices (`ConversationTranscript.vue:136-148`) ─────────────────────────

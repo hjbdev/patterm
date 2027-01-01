@@ -79,6 +79,16 @@ struct LiveSettings {
 }
 
 impl Restarts {
+    /// Reserves `process_id` against concurrent restarts or handoffs.
+    pub(super) fn try_lock_process(&self, process_id: &str) -> bool {
+        lock(&self.restarting).insert(process_id.to_owned())
+    }
+
+    /// Releases a reservation acquired with [`Self::try_lock_process`].
+    pub(super) fn unlock_process(&self, process_id: &str) {
+        lock(&self.restarting).remove(process_id);
+    }
+
     /// Restarts one agent in `project_id`.
     pub async fn restart(
         &self,
@@ -258,6 +268,7 @@ async fn restart(
                         restore_saved_settings,
                         restart_activity_at: Some(current.activity_at),
                     }),
+                    handoff: None,
                 },
             )
             .await
@@ -532,7 +543,7 @@ fn innermost(rows: &[WorktreeRow], target: &Path) -> Option<String> {
         .map(|(_, id)| id.clone())
 }
 
-async fn project_worktree_at(
+pub(super) async fn project_worktree_at(
     db: &Database,
     project_id: &str,
     directory: &Path,
@@ -563,7 +574,11 @@ pub(super) async fn worktree_for_directory(
 
 /// True when the directory lies in the project or one of its registered
 /// worktrees once symlinks are resolved, so a link can't lead outside.
-async fn within_project(db: &Database, project_id: &str, directory: &Path) -> AppResult<bool> {
+pub(super) async fn within_project(
+    db: &Database,
+    project_id: &str,
+    directory: &Path,
+) -> AppResult<bool> {
     let Ok(target) = patterm_platform::fs::canonicalize(directory) else {
         return Ok(false);
     };

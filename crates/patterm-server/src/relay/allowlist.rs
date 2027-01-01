@@ -102,6 +102,7 @@ pub const ROUTES: &[Route] = &[
         "history_search",
     ),
     route("POST", "/api/history/resume", "history_resume"),
+    route("POST", "/api/history/handoff", "history_handoff"),
     // The history page's read-only paths.
     route(
         "GET",
@@ -526,6 +527,7 @@ pub const OPERATIONS: &[Operation] = &[
     operation("patterm:agent:task-stop", "integrated_task_stop"),
     operation("patterm:agent:compact", "integrated_command (compact)"),
     operation("patterm:agent:restart", "integrated_restart"),
+    operation("patterm:agent:handoff", "integrated_handoff"),
     operation("patterm:agent:new", "integrated_new"),
     operation("patterm:agent:close-answer", "close_request_answer"),
     // allowedTools extras: bots restart over the socket under control.
@@ -650,6 +652,7 @@ mod tests {
             ("GET", "/api/projects/project_a/history"),
             ("GET", "/api/projects/project_a/history/search"),
             ("POST", "/api/history/resume"),
+            ("POST", "/api/history/handoff"),
             ("GET", "/api/projects/project_a/history/families"),
             ("GET", "/api/history/conversations/conversation_1"),
             ("GET", "/api/projects/project_a/media"),
@@ -710,6 +713,7 @@ mod tests {
             "patterm:agent:task-stop",
             "patterm:agent:compact",
             "patterm:agent:restart",
+            "patterm:agent:handoff",
             "patterm:agent:new",
             "patterm:agent:close-answer",
         ] {

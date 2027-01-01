@@ -14,6 +14,7 @@ pub mod context;
 pub mod delivery;
 pub mod files;
 pub mod finished;
+pub mod handoff;
 pub mod hibernation;
 pub mod launch;
 pub mod new_session;
@@ -934,6 +935,8 @@ impl Agents {
             self.add_archive_fallback(app, process_id, &mut subscribed.snapshot)
                 .await?;
         }
+        self.add_handoff_splice(app, process_id, &mut subscribed.snapshot)
+            .await?;
         tracing::debug!(
             target: "patterm::thread_load",
             process = process_id,
@@ -1016,18 +1019,334 @@ impl Agents {
         if cursor.starts_with(sync::PREFIX) {
             return sync::older(self.conversation_snapshot(app, process_id).await?, cursor);
         }
+        if cursor.starts_with(archive::HANDOFF_PREFIX) {
+            return self.handoff_older(app, &session_id, cursor).await;
+        }
         if cursor.starts_with(archive::PREFIX) {
-            return self
+            let mut page = self
                 .archive_older(app, process_id, &session_id, cursor)
-                .await;
+                .await?;
+            if page.cursor.is_none() {
+                self.chain_handoff_after_end(app, &session_id, &mut page)
+                    .await?;
+            }
+            return Ok(page);
         }
         if let Some(page) = self.hibernated_older(process_id) {
             return Ok(page);
         }
-        app.harnesses
+        let mut page = app
+            .harnesses
             .older(&session_id, cursor)
             .await
-            .map_err(host_error)
+            .map_err(host_error)?;
+        if page.cursor.is_none() {
+            self.chain_handoff_after_end(app, &session_id, &mut page)
+                .await?;
+        }
+        Ok(page)
+    }
+
+    /// When a session was handed off from an earlier conversation and its
+    /// snapshot starts at the beginning of the new session (`history_cursor` is
+    /// `None`), prepends the Handoff Divider row and attaches a `handoff:` cursor
+    /// pointing to the predecessor conversation's tail so the UI splices it above
+    /// the divider seamlessly.
+    async fn add_handoff_splice(
+        &self,
+        app: &App,
+        process_id: &str,
+        snapshot: &mut Snapshot,
+    ) -> AppResult<()> {
+        let Some(session_id) = self.session_of(process_id) else {
+            return Ok(());
+        };
+        if snapshot.history_cursor.is_some() {
+            return Ok(());
+        }
+        let Some((project_id, from_session_id, from_conv_id, info)) =
+            self.session_handoff_row(app, &session_id).await?
+        else {
+            return Ok(());
+        };
+        let divider_id = format!("handoff_divider:{session_id}");
+        if !snapshot.messages.iter().any(|m| m.id == divider_id) {
+            snapshot.messages.insert(
+                0,
+                patterm_protocol::conversation::Message::handoff_divider(divider_id, info),
+            );
+        }
+        if let Some((conv_id, count)) = self
+            .resolve_predecessor_history(
+                app,
+                &project_id,
+                from_session_id.as_deref(),
+                from_conv_id.as_deref(),
+            )
+            .await?
+            && count > 0
+        {
+            snapshot.history_cursor = Some(archive::handoff_cursor(&conv_id, count, None, 0));
+            snapshot.history_unavailable = Some(false);
+        }
+        Ok(())
+    }
+
+    /// When paging through a handed-off session's own archive/native history
+    /// reaches its earliest row (`cursor == None`), chains into the predecessor
+    /// conversation via a `handoff:` cursor (with the divider attached) or
+    /// directly emits the divider when no archived predecessor exists.
+    async fn chain_handoff_after_end(
+        &self,
+        app: &App,
+        session_id: &str,
+        page: &mut patterm_protocol::conversation::OlderPage,
+    ) -> AppResult<()> {
+        let Some((project_id, from_session_id, from_conv_id, info)) =
+            self.session_handoff_row(app, session_id).await?
+        else {
+            return Ok(());
+        };
+        if let Some((conv_id, count)) = self
+            .resolve_predecessor_history(
+                app,
+                &project_id,
+                from_session_id.as_deref(),
+                from_conv_id.as_deref(),
+            )
+            .await?
+            && count > 0
+        {
+            page.cursor = Some(archive::handoff_cursor(
+                &conv_id,
+                count,
+                Some(session_id),
+                0,
+            ));
+        } else {
+            let divider_id = format!("handoff_divider:{session_id}");
+            page.messages.insert(
+                0,
+                patterm_protocol::conversation::Message::handoff_divider(divider_id, info),
+            );
+        }
+        Ok(())
+    }
+
+    async fn handoff_older(
+        &self,
+        app: &App,
+        session_id: &str,
+        cursor: &str,
+    ) -> AppResult<patterm_protocol::conversation::OlderPage> {
+        let empty = || patterm_protocol::conversation::OlderPage {
+            messages: Vec::new(),
+            cursor: None,
+            archived_messages: Vec::new(),
+        };
+        let pos = archive::decode_handoff(cursor)?;
+        let project_id: Option<String> =
+            sqlx::query_scalar("select project_id from sessions where id = ?")
+                .bind(session_id)
+                .fetch_optional(app.db.read())
+                .await?;
+        let Some(project_id) = project_id else {
+            return Ok(empty());
+        };
+        let Some(running) = app.history.get().ok() else {
+            return Ok(empty());
+        };
+        // First page of a spliced predecessor is compact (40 rows) so initial
+        // auto-splice stays snappy; deeper scroll-up uses the standard page size.
+        let page_size = if pos.depth == 0 { 40 } else { archive::PAGE };
+        let (rows, next_offset) = archive::read_handoff_page(
+            &running.history,
+            &pos.conversation_id,
+            &project_id,
+            pos.end,
+            page_size,
+        )
+        .await?;
+        let mut messages = Vec::new();
+        if let Some(divider_sid) = &pos.divider_session_id
+            && let Some((_, _, _, info)) = self.session_handoff_row(app, divider_sid).await?
+        {
+            messages.push(patterm_protocol::conversation::Message::handoff_divider(
+                format!("handoff_divider:{divider_sid}"),
+                info,
+            ));
+        }
+        let next_cursor = if next_offset > 0 {
+            Some(archive::handoff_cursor(
+                &pos.conversation_id,
+                next_offset,
+                None,
+                pos.depth.saturating_add(1).min(16),
+            ))
+        } else if pos.depth < 8 {
+            // Reached the start of this predecessor conversation: check if it
+            // was itself handed off from an even earlier conversation.
+            self.predecessor_cursor_for_conversation(
+                app,
+                &project_id,
+                &pos.conversation_id,
+                pos.depth,
+            )
+            .await?
+        } else {
+            None
+        };
+        Ok(patterm_protocol::conversation::OlderPage {
+            messages,
+            cursor: next_cursor,
+            archived_messages: archive::values(&rows)?,
+        })
+    }
+
+    async fn session_handoff_row(
+        &self,
+        app: &App,
+        session_id: &str,
+    ) -> AppResult<
+        Option<(
+            String,
+            Option<String>,
+            Option<String>,
+            patterm_protocol::conversation::HandoffInfo,
+        )>,
+    > {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            project_id: String,
+            handoff_from_session_id: Option<String>,
+            handoff_from_conversation_id: Option<String>,
+            handoff_meta: Option<String>,
+        }
+        let row: Option<Row> = sqlx::query_as(
+            "select project_id, handoff_from_session_id, handoff_from_conversation_id, handoff_meta
+             from sessions where id = ? and handoff_meta is not null",
+        )
+        .bind(session_id)
+        .fetch_optional(app.db.read())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let Some(meta_raw) = row.handoff_meta else {
+            return Ok(None);
+        };
+        let Ok(info) =
+            serde_json::from_str::<patterm_protocol::conversation::HandoffInfo>(&meta_raw)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            row.project_id,
+            row.handoff_from_session_id,
+            row.handoff_from_conversation_id,
+            info,
+        )))
+    }
+
+    async fn resolve_predecessor_history(
+        &self,
+        app: &App,
+        project_id: &str,
+        from_session_id: Option<&str>,
+        from_conv_id: Option<&str>,
+    ) -> AppResult<Option<(String, i64)>> {
+        let Ok(running) = app.history.get() else {
+            return Ok(None);
+        };
+        let reader = running.history.reader();
+        let conv_id = if let Some(id) = from_conv_id.filter(|s| !s.is_empty()) {
+            Some(id.to_owned())
+        } else if let Some(sid) = from_session_id.filter(|s| !s.is_empty()) {
+            let row: Option<(String, Option<String>)> =
+                sqlx::query_as("select harness, resume_id from sessions where id = ?")
+                    .bind(sid)
+                    .fetch_optional(app.db.read())
+                    .await?;
+            match row {
+                Some((harness, resume_id)) => reader
+                    .conversation_for_session(project_id, sid, Some(&harness), resume_id.as_deref())
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let Some(conv_id) = conv_id else {
+            return Ok(None);
+        };
+        let Some(conv) = reader.find_conversation(&conv_id).await.ok().flatten() else {
+            return Ok(None);
+        };
+        if conv.project_id.as_deref() != Some(project_id) {
+            return Ok(None);
+        }
+        Ok(Some((conv.id, conv.message_count.max(0))))
+    }
+
+    async fn predecessor_cursor_for_conversation(
+        &self,
+        app: &App,
+        project_id: &str,
+        conversation_id: &str,
+        depth: u8,
+    ) -> AppResult<Option<String>> {
+        let Ok(running) = app.history.get() else {
+            return Ok(None);
+        };
+        let Some(conv) = running
+            .history
+            .reader()
+            .find_conversation(conversation_id)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let session_id: Option<String> = if let Some(sid) = conv.session_id.as_deref() {
+            Some(sid.to_owned())
+        } else if let Some(native_id) = conv.provider_conversation_id.as_deref() {
+            sqlx::query_scalar(
+                "select id from sessions
+                 where project_id = ? and harness = ? and resume_id = ? and handoff_meta is not null
+                 order by started_at desc limit 1",
+            )
+            .bind(project_id)
+            .bind(&conv.provider)
+            .bind(native_id)
+            .fetch_optional(app.db.read())
+            .await?
+        } else {
+            None
+        };
+        let Some(sid) = session_id else {
+            return Ok(None);
+        };
+        let Some((_, from_sid, from_conv, _)) = self.session_handoff_row(app, &sid).await? else {
+            return Ok(None);
+        };
+        let Some((prev_conv_id, prev_count)) = self
+            .resolve_predecessor_history(app, project_id, from_sid.as_deref(), from_conv.as_deref())
+            .await?
+        else {
+            return Ok(None);
+        };
+        if prev_conv_id == conversation_id || prev_count <= 0 {
+            return Ok(None);
+        }
+        Ok(Some(archive::handoff_cursor(
+            &prev_conv_id,
+            prev_count,
+            Some(&sid),
+            depth.saturating_add(1),
+        )))
     }
 
     async fn archive_older(

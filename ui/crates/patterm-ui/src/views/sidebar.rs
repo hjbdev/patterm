@@ -4258,6 +4258,7 @@ mod tests {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SidebarMenuActionKind {
     Rename,
+    Handoff,
     Snooze,
     Wake,
     Timer,
@@ -4334,6 +4335,20 @@ pub(super) fn sidebar_menu_actions(
                 &icons::PENCIL,
                 SidebarMenuActionKind::Rename,
             ));
+            let is_top_level = s
+                .sessions
+                .iter()
+                .find(|sess| sess.id == *session_id)
+                .is_some_and(|sess| sess.parent_id.is_none());
+            if host.is_none() && is_top_level && !process_id.is_empty() {
+                actions.push(sidebar_menu_action(
+                    target,
+                    "sb-ctx-handoff",
+                    "Hand off…",
+                    &icons::ARROW_RIGHT,
+                    SidebarMenuActionKind::Handoff,
+                ));
+            }
             if host.is_none() {
                 if *snoozed {
                     actions.push(sidebar_menu_action(
@@ -4564,6 +4579,11 @@ pub(super) fn apply_sidebar_menu_action(
             }
             SidebarMenuTarget::Project { .. } => {}
         },
+        SidebarMenuActionKind::Handoff => {
+            if let SidebarMenuTarget::Session { session_id, .. } = &target {
+                st.open_handoff_session(session_id);
+            }
+        }
         SidebarMenuActionKind::Snooze => {
             st.open_sidebar_agent_snooze(target);
         }

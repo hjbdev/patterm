@@ -14,6 +14,7 @@ mod js;
 mod link;
 mod media;
 mod prose;
+mod query;
 mod read;
 mod redact;
 mod search;
@@ -44,6 +45,11 @@ pub use ingest::{
 pub use link::{LinkContext, LinkProject, LinkSession, LinkWorktree};
 pub use media::{MediaData, MediaItem, MediaList, MediaQuery, ResumedConversation};
 pub use prose::label as prose_label;
+pub use query::{
+    FilteredGetPage, FilteredGetQuery, FilteredMessage, GrepContextRow, GrepConversationSummary,
+    GrepHit, GrepQuery, GrepResults, OutlineConversation, OutlineQuery, OutlineResult,
+    OutlineToolSummary, OutlineTurn,
+};
 pub use read::{
     Archive, ArchiveQuery, Conversation, ConversationList, ConversationPage, GetQuery, ImportBatch,
     ImportFile, ImportStatus, ListQuery, Media, Message, ProseConversation, ProseMessage,

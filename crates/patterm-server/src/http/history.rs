@@ -11,10 +11,11 @@ use patterm_history::{
     GetQuery, ImportBatch, ImportFile, ImportRequest, ListQuery, MediaData, MediaList, Provider,
     ResumedConversation, Trigger,
 };
+use patterm_protocol::agents::AgentHandedOff;
 use patterm_protocol::history::{
-    HistoryFamiliesQuery, HistoryImport, HistoryImportEnqueued, HistoryImportQueueSnapshot,
-    HistoryListQuery, HistoryPageQuery, HistoryProvider, HistoryResetImports, HistoryResume,
-    HistoryResumed, HistorySearchQuery, MediaQuery,
+    HistoryFamiliesQuery, HistoryHandoff, HistoryImport, HistoryImportEnqueued,
+    HistoryImportQueueSnapshot, HistoryListQuery, HistoryPageQuery, HistoryProvider,
+    HistoryResetImports, HistoryResume, HistoryResumed, HistorySearchQuery, MediaQuery,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -36,6 +37,7 @@ pub fn routes() -> ApiRouter {
         .post("/api/history/import", trigger_import)
         .post("/api/history/reset-imports", reset_imports)
         .post("/api/history/resume", resume)
+        .post("/api/history/handoff", handoff)
 }
 
 #[derive(Serialize)]
@@ -181,6 +183,16 @@ async fn resume(
     )
     .await?;
     Ok(Json(resumed))
+}
+
+/// Continues an imported conversation on another harness/model with a compact
+/// handoff seed and spliced prior transcript.
+async fn handoff(
+    State(app): State<App>,
+    ApiJson(input): ApiJson<HistoryHandoff>,
+) -> AppResult<Json<AgentHandedOff>> {
+    let handed_off = crate::agents::handoff::handoff_history(&app, input).await?;
+    Ok(Json(handed_off))
 }
 
 async fn conversation(

@@ -588,6 +588,16 @@ fn agent_menu_sheet(s: &AppState, sess: &SessionEntry) -> El {
             |st| st.wake_agent(),
         ));
     }
+    if sess.parent_id.is_none() && !sess.process_id.is_empty() {
+        let handoff_sid = sess.id.clone();
+        rows.push(agent_menu_row(
+            "conv-more-handoff",
+            &icons::ARROW_RIGHT,
+            "Hand off…",
+            false,
+            move |st| st.open_handoff_session(&handoff_sid),
+        ));
+    }
     rows.push(separator("conv-more-sep"));
     rows.push(agent_menu_row(
         "conv-more-close",

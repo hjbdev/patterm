@@ -504,6 +504,9 @@ pub struct ChatRow {
     /// Who wrote a user turn.
     pub sender: RowSender,
     pub attachments: Vec<ChatAttachment>,
+    /// Present on synthetic handoff divider rows placed between spliced
+    /// predecessor messages and the new session's live turns.
+    pub handoff: Option<patterm_protocol::conversation::HandoffInfo>,
 }
 
 impl Default for ChatRow {
@@ -550,6 +553,7 @@ impl Default for ChatRow {
             execute_figures: Vec::new(),
             sender: RowSender::User,
             attachments: Vec::new(),
+            handoff: None,
         }
     }
 }
