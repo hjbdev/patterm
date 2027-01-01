@@ -77,6 +77,11 @@ pub struct Plan {
 #[derive(Clone, Debug)]
 pub struct HandoffPlan {
     pub from_session_id: Option<String>,
+    /// Verified predecessor session authorised to transfer context (secrets,
+    /// open todo assignments, worktree links, scratchpads, references). Kept
+    /// separate from `from_session_id` so transcript-only links or kept live
+    /// agents never lose ownership of their secrets or todos.
+    pub inherit_from_session_id: Option<String>,
     pub from_conversation_id: Option<String>,
     pub meta: patterm_protocol::conversation::HandoffInfo,
     /// Compact deterministic handoff seed appended to the agent's launch context.
@@ -1347,7 +1352,7 @@ async fn register_with_placement(
         None => match plan
             .handoff
             .as_ref()
-            .and_then(|h| h.from_session_id.as_deref())
+            .and_then(|h| h.inherit_from_session_id.as_deref())
         {
             Some(from_session_id) => {
                 handoff_predecessor(&mut tx, &session_id, &plan.project_id, from_session_id).await?
@@ -1461,14 +1466,26 @@ async fn predecessor(
         .bind(session_id)
         .execute(&mut *tx)
         .await?;
-    // A resumed conversation keeps its generated title and last recap until
-    // the next one replaces them.
+    // A resumed conversation keeps its generated title, handoff lineage, and
+    // last recap until the next one replaces them.
     sqlx::query(
         "update sessions set auto_title = (select auto_title from sessions where id = ?)
          where id = ? and auto_title is null",
     )
     .bind(&predecessor)
     .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "update sessions set (handoff_from_session_id, handoff_from_conversation_id, handoff_meta) =
+           (select handoff_from_session_id, handoff_from_conversation_id, handoff_meta
+            from sessions where id = ?)
+         where id = ? and handoff_meta is null
+           and exists (select 1 from sessions where id = ? and handoff_meta is not null)",
+    )
+    .bind(&predecessor)
+    .bind(session_id)
+    .bind(&predecessor)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -1501,7 +1518,12 @@ async fn handoff_predecessor(
     from_session_id: &str,
 ) -> AppResult<Option<String>> {
     let predecessor: Option<String> = sqlx::query_scalar(
-        "select id from sessions where id = ? and project_id = ? and id != ? limit 1",
+        "select s.id from sessions s
+         where s.id = ? and s.project_id = ? and s.id != ?
+           and not exists (
+             select 1 from processes p where p.id = s.process_id and p.status = 'running'
+           )
+         limit 1",
     )
     .bind(from_session_id)
     .bind(project_id)

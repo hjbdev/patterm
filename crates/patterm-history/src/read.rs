@@ -413,7 +413,7 @@ impl Reader {
             .await
     }
 
-    async fn conversation_in(
+    pub(crate) async fn conversation_in(
         &self,
         connection: &mut SqliteConnection,
         id: &str,

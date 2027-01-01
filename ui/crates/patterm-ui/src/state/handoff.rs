@@ -236,8 +236,13 @@ impl AppState {
             out.insert(0, (String::new(), "Default".to_owned()));
             return out;
         }
-        // Fallback when model catalog hasn't loaded yet or in demo mode.
+        // On a live server, never fabricate unverified fallback model IDs when
+        // model discovery returned nothing; let the harness CLI use its own default.
         let mut out = vec![(String::new(), "Default".to_owned())];
+        if self.conn == ConnState::Live {
+            return out;
+        }
+        // Offline demo-mode placeholders only.
         let defaults: &[(&str, &str)] = match harness {
             HarnessId::Codex => &[
                 ("gpt-5.4", "GPT-5.4"),
@@ -253,8 +258,8 @@ impl AppState {
                 ("gemini-3-flash", "Gemini 3 Flash"),
             ],
             HarnessId::OpenCode => &[
-                ("gpt-5.4", "GPT-5.4"),
-                ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+                ("openai/gpt-5.4", "GPT-5.4"),
+                ("anthropic/claude-sonnet-4-6", "Claude Sonnet 4.6"),
             ],
         };
         for (id, label) in defaults {
@@ -292,13 +297,13 @@ impl AppState {
         self.handoff.model_combo = ComboboxState::default();
         self.handoff.reasoning_combo = ComboboxState::default();
 
-        // Pick default preset's model/reasoning when available, else first model.
+        // Pick default preset's model/reasoning when configured and present,
+        // otherwise stay on CLI Default ("") so we never send an unverified ID.
         let profile = self.selected_launch_profile(harness, 0);
         let models = self.handoff_model_options(harness);
         self.handoff.model = profile
             .model
             .filter(|m| models.iter().any(|(id, _)| id == m))
-            .or_else(|| models.get(1).map(|(id, _)| id.clone()))
             .unwrap_or_default();
 
         let levels = self.handoff_reasoning_options(harness, &self.handoff.model);
@@ -506,5 +511,22 @@ fn title_case(value: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_opencode_defaults_to_cli_default_when_catalog_empty() {
+        let mut state = AppState::live();
+        state.conn = ConnState::Live;
+        state.select_handoff_harness(HarnessId::OpenCode);
+        assert_eq!(state.handoff.model, "");
+        assert_eq!(
+            state.handoff_model_options(HarnessId::OpenCode),
+            vec![(String::new(), "Default".to_owned())]
+        );
     }
 }

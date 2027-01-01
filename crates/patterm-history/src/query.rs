@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use regex::RegexBuilder;
 use serde::Serialize;
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use crate::read::{
     Conversation, MESSAGE_COLUMNS, Message, Provider, Reader, conversation_columns, visible,
@@ -139,6 +139,7 @@ pub struct GrepResults {
 
 #[derive(Debug, Clone)]
 pub struct OutlineQuery {
+    pub project_id: Option<String>,
     pub conversation_ids: Vec<String>,
     pub include_tools: bool,
     pub max_turns: usize,
@@ -418,7 +419,10 @@ impl Reader {
         }
         .to_owned();
 
-        let conversations = self.resolve_grep_conversations(query).await?;
+        let mut snapshot = self.pool.begin().await?;
+        let conversations = self
+            .resolve_grep_conversations_in(&mut snapshot, query)
+            .await?;
         let mut matches = Vec::new();
         let mut conv_summaries = Vec::new();
         let mut total_matches = 0usize;
@@ -437,7 +441,12 @@ impl Reader {
                 break;
             }
             let msgs = self
-                .conversation_messages_slice(&conv.id, query.seq_from, query.seq_to)
+                .conversation_messages_slice_in(
+                    &mut snapshot,
+                    &conv.id,
+                    query.seq_from,
+                    query.seq_to,
+                )
                 .await?;
             scanned_messages += msgs.len();
 
@@ -599,15 +608,21 @@ impl Reader {
 
     /// Compact turn-by-turn outline of one or more conversations (oldest-first).
     pub async fn outline(&self, query: &OutlineQuery) -> Result<OutlineResult> {
+        let mut snapshot = self.pool.begin().await?;
         let mut conversations = Vec::new();
         let max_turns = query.max_turns.clamp(1, 300);
 
         for conv_id in &query.conversation_ids {
-            let Some(conv) = self.find_conversation(conv_id).await? else {
+            let Some(conv) = self.conversation_in(&mut snapshot, conv_id).await? else {
                 continue;
             };
+            if let Some(expected_project) = query.project_id.as_deref()
+                && conv.project_id.as_deref() != Some(expected_project)
+            {
+                continue;
+            }
             let msgs = self
-                .conversation_messages_slice(conv_id, None, None)
+                .conversation_messages_slice_in(&mut snapshot, conv_id, None, None)
                 .await?;
             let mut turns: Vec<OutlineTurn> = Vec::new();
             let mut cur_seq_start = 0i64;
@@ -771,8 +786,15 @@ impl Reader {
     }
 
     /// Range/tail/filtered message read with per-message and total byte caps.
+    /// Reads the conversation header and messages from one SQLite snapshot so
+    /// project-scope authorization and message content can never skew across a
+    /// concurrent reimport.
     pub async fn get_filtered(&self, query: &FilteredGetQuery) -> Result<FilteredGetPage> {
-        let Some(conversation) = self.find_conversation(&query.conversation_id).await? else {
+        let mut snapshot = self.pool.begin().await?;
+        let Some(conversation) = self
+            .conversation_in(&mut snapshot, &query.conversation_id)
+            .await?
+        else {
             return Ok(FilteredGetPage {
                 conversation: None,
                 messages: Vec::new(),
@@ -782,7 +804,12 @@ impl Reader {
             });
         };
         let all = self
-            .conversation_messages_slice(&query.conversation_id, query.seq_from, query.seq_to)
+            .conversation_messages_slice_in(
+                &mut snapshot,
+                &query.conversation_id,
+                query.seq_from,
+                query.seq_to,
+            )
             .await?;
         let filtered: Vec<Message> = all
             .into_iter()
@@ -798,6 +825,7 @@ impl Reader {
             .collect();
         let total_matching = filtered.len() as i64;
         let limit = query.limit.clamp(1, 200) as usize;
+        let tail_mode = query.from_end && query.anchor_message_id.is_none();
 
         let start = if let Some(anchor) = query.anchor_message_id.as_deref() {
             filtered
@@ -805,13 +833,13 @@ impl Reader {
                 .position(|m| m.id == anchor)
                 .map(|idx| idx.saturating_sub(limit / 2))
                 .unwrap_or(0)
-        } else if query.from_end {
+        } else if tail_mode {
             let offset = query.offset.max(0) as usize;
             filtered.len().saturating_sub(offset.saturating_add(limit))
         } else {
             (query.offset.max(0) as usize).min(filtered.len())
         };
-        let end = if query.from_end && query.anchor_message_id.is_none() {
+        let end = if tail_mode {
             let offset = query.offset.max(0) as usize;
             filtered.len().saturating_sub(offset)
         } else {
@@ -830,7 +858,16 @@ impl Reader {
         let mut truncated_by_budget = false;
         let mut out = Vec::with_capacity(slice.len());
 
-        for msg in slice {
+        // When reading from the end (`from_end = true`), budget newest-first so
+        // bulky earlier tool outputs never crowd out the final turns, then
+        // restore chronological order.
+        let ordered: Box<dyn Iterator<Item = &Message>> = if tail_mode {
+            Box::new(slice.iter().rev())
+        } else {
+            Box::new(slice.iter())
+        };
+
+        for msg in ordered {
             let body = if msg.kind == "tool_call" || msg.kind == "tool_result" || msg.role == "tool"
             {
                 searchable_body(msg)
@@ -866,9 +903,12 @@ impl Reader {
                 full_bytes: was_cut.then_some(full_len),
             });
         }
+        if tail_mode {
+            out.reverse();
+        }
 
         let has_more = truncated_by_budget
-            || if query.from_end && query.anchor_message_id.is_none() {
+            || if tail_mode {
                 start > 0
             } else {
                 end < filtered.len()
@@ -883,9 +923,21 @@ impl Reader {
         })
     }
 
-    async fn resolve_grep_conversations(&self, query: &GrepQuery) -> Result<Vec<Conversation>> {
+    async fn resolve_grep_conversations_in(
+        &self,
+        connection: &mut SqliteConnection,
+        query: &GrepQuery,
+    ) -> Result<Vec<Conversation>> {
         if !query.conversation_ids.is_empty() {
-            let mut found = self.conversations_by_ids(&query.conversation_ids).await?;
+            let mut sql: QueryBuilder<Sqlite> = QueryBuilder::new("select ");
+            sql.push(conversation_columns(self.quiet))
+                .push(" from conversations c where c.id in (select value from json_each(")
+                .push_bind(serde_json::to_string(&query.conversation_ids).unwrap_or_default())
+                .push("))");
+            if let Some(project) = &query.project_id {
+                sql.push(" and c.project_id = ").push_bind(project.clone());
+            }
+            let mut found: Vec<Conversation> = sql.build_query_as().fetch_all(connection).await?;
             // Preserve caller's order (e.g. handoff chain order).
             let pos: HashMap<&str, usize> = query
                 .conversation_ids
@@ -907,11 +959,12 @@ impl Reader {
         }
         sql.push(" order by coalesce(c.updated_at, c.imported_at) desc limit ")
             .push_bind(MAX_SCAN_CONVERSATIONS);
-        Ok(sql.build_query_as().fetch_all(&self.pool).await?)
+        Ok(sql.build_query_as().fetch_all(connection).await?)
     }
 
-    async fn conversation_messages_slice(
+    async fn conversation_messages_slice_in(
         &self,
+        connection: &mut SqliteConnection,
         conversation_id: &str,
         seq_from: Option<i64>,
         seq_to: Option<i64>,
@@ -929,6 +982,85 @@ impl Reader {
             sql.push(" and m.seq <= ").push_bind(to);
         }
         sql.push(" order by m.seq asc");
-        Ok(sql.build_query_as().fetch_all(&self.pool).await?)
+        Ok(sql.build_query_as().fetch_all(connection).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{History, Options};
+
+    #[tokio::test]
+    async fn filtered_get_from_end_budgets_newest_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = History::open(&dir.path().join("history.db"), Options::default())
+            .await
+            .expect("open history");
+        let reader = history.reader();
+        let pool = &history.writer().pool;
+        sqlx::query(
+            "insert into conversations (id, provider, provider_conversation_id, project_id, title, status, metadata, created_at, imported_at)
+             values ('conv_tail', 'codex', 'native_tail', 'proj_a', 'Tool heavy', 'completed', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .expect("insert conversation");
+
+        let big_tool = "x".repeat(4_000);
+        for seq in 1..=4 {
+            sqlx::query(
+                "insert into conversation_messages (id, conversation_id, seq, role, kind, tool_name, text, metadata, created_at)
+                 values (?, 'conv_tail', ?, 'tool', 'tool_result', 'bash', ?, '{}', '2026-01-01T00:00:00Z')",
+            )
+            .bind(format!("m{seq}"))
+            .bind(seq)
+            .bind(&big_tool)
+            .execute(pool)
+            .await
+            .expect("insert tool message");
+        }
+        sqlx::query(
+            "insert into conversation_messages (id, conversation_id, seq, role, kind, text, metadata, created_at)
+             values ('m5', 'conv_tail', 5, 'user', 'message', 'What did you find?', '{}', '2026-01-01T00:00:01Z'),
+                    ('m6', 'conv_tail', 6, 'assistant', 'message', 'FINAL_ANSWER_HERE', '{}', '2026-01-01T00:00:02Z')",
+        )
+        .execute(pool)
+        .await
+        .expect("insert tail turns");
+
+        let page = reader
+            .get_filtered(&FilteredGetQuery {
+                conversation_id: "conv_tail".into(),
+                anchor_message_id: None,
+                seq_from: None,
+                seq_to: None,
+                from_end: true,
+                roles: Vec::new(),
+                kinds: Vec::new(),
+                tool_names: Vec::new(),
+                tool_status: Vec::new(),
+                limit: 80,
+                offset: 0,
+                max_message_bytes: 2_000,
+                max_bytes: 4_500,
+            })
+            .await
+            .expect("get_filtered");
+
+        assert!(page.truncated_by_budget);
+        assert!(page.has_more);
+        assert_eq!(page.messages.last().map(|m| m.seq), Some(6));
+        assert_eq!(
+            page.messages.last().map(|m| m.text.as_str()),
+            Some("FINAL_ANSWER_HERE")
+        );
+        // Returned slice stays in chronological order.
+        let seqs: Vec<i64> = page.messages.iter().map(|m| m.seq).collect();
+        let mut sorted = seqs.clone();
+        sorted.sort();
+        assert_eq!(seqs, sorted);
+        assert!(seqs.contains(&5));
+        assert!(seqs.contains(&6));
     }
 }

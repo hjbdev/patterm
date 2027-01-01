@@ -162,6 +162,73 @@ async fn start_agent(app: &App, request: Request) -> AppResult<Launched> {
     Ok(launched)
 }
 
+/// Validates a handoff target harness, resolved model/reasoning/service-tier
+/// selection, installed CLI, and OpenCode `provider/model` format before a live
+/// handoff stops its source agent.
+pub(super) async fn validate_handoff_target(
+    db: &Database,
+    harness: HarnessId,
+    model: Option<String>,
+    reasoning: Option<String>,
+    service_tier: Option<String>,
+) -> AppResult<LaunchSelection> {
+    let probe = Request {
+        harness: Some(harness),
+        model,
+        reasoning,
+        service_tier,
+        // `handoff` is `Some` in `start::selection` only to bypass the default
+        // preset when an explicit model is supplied; mirror that rule here.
+        ..Request::default()
+    };
+    let selection = if probe
+        .model
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty())
+    {
+        LaunchSelection {
+            harness,
+            model: probe.model.clone(),
+            reasoning: probe.reasoning.clone(),
+            service_tier: probe.service_tier.clone(),
+            preset_id: None,
+            preset_name: None,
+        }
+    } else {
+        selection(db, &probe).await?
+    };
+    if selection.service_tier.is_some()
+        && !AgentCapabilities::of(selection.harness)
+            .features
+            .service_tier
+    {
+        return Err(AppError::refused(format!(
+            "{} does not support service tier overrides",
+            selection.harness.label()
+        )));
+    }
+    if selection.harness == HarnessId::OpenCode
+        && let Some(model) = selection.model.as_deref()
+        && !model
+            .split_once('/')
+            .is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty())
+    {
+        return Err(AppError::refused(format!(
+            "OpenCode model must be provider/model, got '{model}'"
+        )));
+    }
+    crate::harnesses::executable(db, selection.harness)
+        .await?
+        .ok_or_else(|| {
+            AppError::refused(format!(
+                "{} is not installed or available on this host",
+                launch::display_name(selection.harness.as_str())
+            ))
+        })?;
+    Ok(selection)
+}
+
 /// Fresh launches fall back to the harness's default preset. A resumed
 /// conversation or a bot keeps its own settings unless a preset is named.
 async fn selection(db: &Database, request: &Request) -> AppResult<LaunchSelection> {

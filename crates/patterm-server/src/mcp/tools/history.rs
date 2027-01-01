@@ -413,6 +413,7 @@ async fn outline(call: Call, args: OutlineArgs) -> AppResult<Value> {
         .history
         .reader()
         .outline(&OutlineQuery {
+            project_id: conv.project_id,
             conversation_ids,
             include_tools: args.include_tools,
             max_turns: args.max_turns,

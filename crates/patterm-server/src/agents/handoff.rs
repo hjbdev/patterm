@@ -112,15 +112,19 @@ async fn handoff_live_inner(app: &App, request: AgentHandoff) -> AppResult<Agent
             "This agent is still working. Wait for it to finish or stop the turn before handing off.",
         ));
     }
-    // Check target harness availability before stopping the source agent.
-    crate::harnesses::executable(&app.db, request.harness)
-        .await?
-        .ok_or_else(|| {
-            refused(format!(
-                "{} is not installed or available on this host",
-                launch::display_name(request.harness.as_str())
-            ))
-        })?;
+    let to_model = clean_opt(request.model.as_deref());
+    let to_reasoning = clean_opt(request.reasoning.as_deref());
+    let to_service_tier = clean_opt(request.service_tier.as_deref());
+    // Validate target harness, resolved model/OpenCode format, service tier,
+    // and executable before holding timers or stopping the source agent.
+    let target_selection = start::validate_handoff_target(
+        &app.db,
+        request.harness,
+        to_model.clone(),
+        to_reasoning.clone(),
+        to_service_tier.clone(),
+    )
+    .await?;
 
     let held = if !request.keep_original {
         Some(app.timers.hold_owner(&request.process_id).await?)
@@ -216,12 +220,11 @@ async fn handoff_live_inner(app: &App, request: AgentHandoff) -> AppResult<Agent
         }
 
         let to_provider = request.harness.as_str().to_owned();
-        let to_model = clean_opt(request.model.as_deref());
         let (seed_context, meta) = build_seed_and_meta(SeedInput {
             from_provider: source.harness.clone(),
             from_model: live_model,
             to_provider: to_provider.clone(),
-            to_model: to_model.clone(),
+            to_model: to_model.clone().or_else(|| target_selection.model.clone()),
             from_conversation_id: from_conversation_id.clone(),
             from_session_id: Some(source.session_id.clone()),
             original_prompt,
@@ -241,8 +244,8 @@ async fn handoff_live_inner(app: &App, request: AgentHandoff) -> AppResult<Agent
                 harness: Some(request.harness),
                 preset: None,
                 model: to_model,
-                reasoning: clean_opt(request.reasoning.as_deref()),
-                service_tier: clean_opt(request.service_tier.as_deref()),
+                reasoning: to_reasoning,
+                service_tier: to_service_tier,
                 project_id: source.project_id.clone(),
                 worktree_id,
                 cwd,
@@ -257,6 +260,8 @@ async fn handoff_live_inner(app: &App, request: AgentHandoff) -> AppResult<Agent
                 resume: None,
                 handoff: Some(HandoffPlan {
                     from_session_id: Some(source.session_id.clone()),
+                    inherit_from_session_id: (!request.keep_original)
+                        .then_some(source.session_id.clone()),
                     from_conversation_id,
                     meta,
                     seed_context,
@@ -361,14 +366,17 @@ pub async fn handoff_history(app: &App, request: HistoryHandoff) -> AppResult<Ag
             "conversation is outside the current caller project",
         ));
     }
-    crate::harnesses::executable(&app.db, request.harness)
-        .await?
-        .ok_or_else(|| {
-            refused(format!(
-                "{} is not installed or available on this host",
-                launch::display_name(request.harness.as_str())
-            ))
-        })?;
+    let to_model = clean_opt(request.model.as_deref());
+    let to_reasoning = clean_opt(request.reasoning.as_deref());
+    let to_service_tier = clean_opt(request.service_tier.as_deref());
+    let target_selection = start::validate_handoff_target(
+        &app.db,
+        request.harness,
+        to_model.clone(),
+        to_reasoning.clone(),
+        to_service_tier.clone(),
+    )
+    .await?;
 
     let decided_at = now_iso();
     let replace = match request.replace_process_id.as_deref() {
@@ -412,26 +420,26 @@ pub async fn handoff_history(app: &App, request: HistoryHandoff) -> AppResult<Ag
     .await;
 
     let to_provider = request.harness.as_str().to_owned();
-    let to_model = clean_opt(request.model.as_deref());
-    let from_model = match conversation.session_id.as_deref() {
-        Some(sid) => sqlx::query_scalar::<_, Option<String>>(
-            "select model from sessions where id = ? limit 1",
-        )
-        .bind(sid)
-        .fetch_optional(app.db.read())
-        .await
-        .ok()
-        .flatten()
-        .flatten(),
-        None => None,
-    };
+    // Only link/inherit a verified exact native Patterm session — never trust a
+    // directory-only `conversation.session_id` match from `history.db` (which
+    // can belong to a different native thread or a currently running agent).
+    let verified = verified_native_session(
+        &app.db,
+        &request.project_id,
+        &conversation.provider,
+        conversation.provider_conversation_id.as_deref(),
+    )
+    .await;
+    let from_session_id = verified.as_ref().map(|(id, _, _)| id.clone());
+    let from_model = verified.as_ref().and_then(|(_, model, _)| model.clone());
+    let inherit_from_session_id = verified.and_then(|(id, _, ended)| ended.then_some(id));
     let (seed_context, meta) = build_seed_and_meta(SeedInput {
         from_provider: conversation.provider.clone(),
         from_model,
         to_provider,
-        to_model: to_model.clone(),
+        to_model: to_model.clone().or_else(|| target_selection.model.clone()),
         from_conversation_id: Some(conversation.id.clone()),
-        from_session_id: conversation.session_id.clone(),
+        from_session_id: from_session_id.clone(),
         original_prompt,
         recap,
         recent_turns,
@@ -451,8 +459,8 @@ pub async fn handoff_history(app: &App, request: HistoryHandoff) -> AppResult<Ag
             harness: Some(request.harness),
             preset: None,
             model: to_model,
-            reasoning: clean_opt(request.reasoning.as_deref()),
-            service_tier: clean_opt(request.service_tier.as_deref()),
+            reasoning: to_reasoning,
+            service_tier: to_service_tier,
             project_id: request.project_id.clone(),
             worktree_id,
             cwd: Some(cwd),
@@ -466,7 +474,8 @@ pub async fn handoff_history(app: &App, request: HistoryHandoff) -> AppResult<Ag
             initial_attachments: Vec::new(),
             resume: None,
             handoff: Some(HandoffPlan {
-                from_session_id: conversation.session_id.clone(),
+                from_session_id,
+                inherit_from_session_id,
                 from_conversation_id: Some(conversation.id.clone()),
                 meta,
                 seed_context,
@@ -728,6 +737,46 @@ async fn collect_history_seed_turns(
     }
 
     (first_user, turns.into(), total_messages)
+}
+
+/// Resolves the exact native Patterm session for an imported conversation,
+/// returning `(session_id, model, ended)`. Never relies on directory-only
+/// `history.db` session links, and reports `ended = true` only when the matched
+/// session has exited and no running process currently owns that native thread.
+async fn verified_native_session(
+    db: &Database,
+    project_id: &str,
+    provider: &str,
+    provider_conversation_id: Option<&str>,
+) -> Option<(String, Option<String>, bool)> {
+    let resume_id = provider_conversation_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let row: (String, Option<String>, i64) = sqlx::query_as(
+        "select s.id, s.model,
+           case when s.exited_at is not null
+                 and not exists (
+                   select 1 from sessions s2
+                   join processes p2 on p2.id = s2.process_id
+                   where s2.project_id = s.project_id
+                     and s2.harness = s.harness
+                     and s2.resume_id = s.resume_id
+                     and p2.status = 'running'
+                 )
+                then 1 else 0 end
+         from sessions s
+         where s.project_id = ? and s.harness = ? and s.resume_id = ?
+         order by s.started_at desc, s.rowid desc
+         limit 1",
+    )
+    .bind(project_id)
+    .bind(provider)
+    .bind(resume_id)
+    .fetch_optional(db.read())
+    .await
+    .ok()
+    .flatten()?;
+    Some((row.0, row.1, row.2 != 0))
 }
 
 async fn resolve_history_conversation(
