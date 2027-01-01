@@ -181,6 +181,12 @@ pub(super) async fn validate_handoff_target(
         // preset when an explicit model is supplied; mirror that rule here.
         ..Request::default()
     };
+    let explicit_reasoning = probe
+        .reasoning
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
     let selection = if probe
         .model
         .as_deref()
@@ -190,13 +196,17 @@ pub(super) async fn validate_handoff_target(
         LaunchSelection {
             harness,
             model: probe.model.clone(),
-            reasoning: probe.reasoning.clone(),
+            reasoning: explicit_reasoning,
             service_tier: probe.service_tier.clone(),
             preset_id: None,
             preset_name: None,
         }
     } else {
-        selection(db, &probe).await?
+        let mut resolved = selection(db, &probe).await?;
+        if let Some(reasoning) = explicit_reasoning {
+            resolved.reasoning = Some(reasoning);
+        }
+        resolved
     };
     if selection.service_tier.is_some()
         && !AgentCapabilities::of(selection.harness)
@@ -256,7 +266,7 @@ async fn selection(db: &Database, request: &Request) -> AppResult<LaunchSelectio
             preset_name: None,
         });
     }
-    presets::launch_selection(
+    let mut resolved = presets::launch_selection(
         db,
         &LaunchRequest {
             harness: request.harness,
@@ -266,7 +276,13 @@ async fn selection(db: &Database, request: &Request) -> AppResult<LaunchSelectio
             service_tier: request.service_tier.clone(),
         },
     )
-    .await
+    .await?;
+    if request.handoff.is_some()
+        && let Some(reasoning) = given(&request.reasoning)
+    {
+        resolved.reasoning = Some(reasoning);
+    }
+    Ok(resolved)
 }
 
 /// The worktree's directory, else the project's.
