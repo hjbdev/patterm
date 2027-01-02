@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0-beta.4] - 2027-01-02
+
 ### Added
 
 - Cross-harness conversation handoffs (`patterm:agent:handoff` and `POST /api/history/handoff`): move a live or historical conversation onto another harness/model with a compact deterministic context seed, cross-harness session context inheritance, transcript splicing above an expandable Handoff Divider, and a new Handoff modal (desktop) / bottom drawer (mobile) reachable via `/handoff`, the sidebar menu, the command palette, the mobile actions sheet, and the History view.
